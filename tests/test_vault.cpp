@@ -2,6 +2,8 @@
 // Build with -DSECUREVAULT_BUILD_TESTS=ON, run the vault_tests binary.
 // Exits non-zero on any failure.
 #include "generator.hpp"
+#include "launchargs.hpp"
+#include "shellintegration.hpp"
 #include "pathutil.hpp"
 #include "settings.hpp"
 #include "wordlist.hpp"
@@ -56,11 +58,13 @@ static bool Dec(const Bytes& secret, const fs::path& in, const fs::path& out) {
     VaultJob j; DecryptFile(secret, in, out, j); return j.ok.load();
 }
 
-// Offsets/sizes of each chunk (word + ciphertext) in a v2 file.
+static size_t HeaderLen(const Bytes& file) { return file.size() > 4 && file[4] == 3 ? 370 : 25; }
+
+// Offsets/sizes of each chunk (word + ciphertext) in a v2 or v3 file.
 struct Span { size_t off, len; };
 static std::vector<Span> Chunks(const Bytes& file) {
     std::vector<Span> v;
-    size_t pos = 25;  // header
+    size_t pos = HeaderLen(file);
     while (pos + 4 <= file.size()) {
         uint32_t w = (uint32_t(file[pos]) << 24) | (uint32_t(file[pos + 1]) << 16) |
                      (uint32_t(file[pos + 2]) << 8) | uint32_t(file[pos + 3]);
@@ -122,12 +126,12 @@ static void TestTamperingAndTruncation() {
     // 2. Remove the last two chunks.
     { Bytes b(good.begin(), good.begin() + spans[2].off); expectReject(b, "truncate: last two chunks removed"); }
     // 3. Remove everything after the header.
-    { Bytes b(good.begin(), good.begin() + 25); expectReject(b, "truncate: header only"); }
+    { Bytes b(good.begin(), good.begin() + HeaderLen(good)); expectReject(b, "truncate: header only"); }
     // 4. Cut mid-chunk.
     { Bytes b(good.begin(), good.end() - 10); expectReject(b, "truncate: cut mid-chunk"); }
     // 5. Swap chunks 0 and 1.
     {
-        Bytes b(good.begin(), good.begin() + 25);
+        Bytes b(good.begin(), good.begin() + HeaderLen(good));
         for (int idx : {1, 0, 2, 3})
             b.insert(b.end(), good.begin() + spans[idx].off, good.begin() + spans[idx].off + spans[idx].len);
         expectReject(b, "reorder: chunks 0 and 1 swapped");
@@ -325,14 +329,14 @@ static void TestInspectAndVerify() {
     CHECK(Enc(kSecret, in, enc), "encrypt for inspect tests");
 
     FileInfo info = InspectFile(enc);
-    CHECK(info.version == 2 && info.chunks == 4 && info.structure_ok && info.chunk_size == 65536,
-          "inspect: v2, 4 chunks, structure ok");
+    CHECK(info.version == 3 && info.chunks == 4 && info.structure_ok && info.chunk_size == 65536 && info.key_slots == 1,
+          "inspect: v3, 4 chunks, 1 key slot, structure ok");
 
     Bytes good = ReadAll(enc);
     auto spans = Chunks(good);
     { Bytes b(good.begin(), good.begin() + spans[3].off); WriteAll(mod, b);
       FileInfo t = InspectFile(mod);
-      CHECK(t.version == 2 && !t.structure_ok, "inspect: truncated file is flagged"); }
+      CHECK(t.version == 3 && !t.structure_ok, "inspect: truncated file is flagged"); }
     { Bytes b = good; b.push_back(0); WriteAll(mod, b);
       CHECK(!InspectFile(mod).structure_ok, "inspect: trailing byte is flagged"); }
 
@@ -359,6 +363,294 @@ static void TestInspectAndVerify() {
     WriteAll(mod, MakeLegacyV1(RandomData(70000, 8)));
     VaultJob lj; VerifyFile(kSecret, mod, lj);
     CHECK(lj.ok.load(), "verify: legacy v1 file passes");
+}
+
+static Bytes MakeLegacyV2(const Bytes& data) {
+    // The SecureVault 1.1 - 1.4 layout: 25-byte header, PBKDF2 key, no key slots.
+    Bytes salt = RandomBytes(kSaltLen);
+    Bytes header = {'S', 'V', 'L', 'T', 2, 0, 1, 0, 0};  // version 2, chunk size 65536
+    header.insert(header.end(), salt.begin(), salt.end());
+    auto key = DeriveKey(kSecret, salt.data(), salt.size());
+    Bytes file = header;
+    uint64_t counter = 0;
+    for (size_t off = 0; off < data.size() || off == 0; off += 65536) {
+        size_t n = std::min<size_t>(65536, data.size() - off);
+        bool fin = off + 65536 >= data.size();
+        uint8_t nonce[kNonceLen] = {0};
+        for (int i = 0; i < 8; i++) nonce[4 + i] = uint8_t(counter >> (8 * (7 - i)));
+        Bytes aad = header;
+        aad.push_back(fin ? 1 : 0);
+        Bytes ct = AesGcmEncrypt(key, nonce, data.data() + off, n, aad.data(), aad.size());
+        uint32_t w = (uint32_t)ct.size() | (fin ? 0x80000000u : 0u);
+        uint8_t wb[4] = {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w)};
+        file.insert(file.end(), wb, wb + 4);
+        file.insert(file.end(), ct.begin(), ct.end());
+        counter++;
+        if (fin) break;
+    }
+    return file;
+}
+
+static std::string HexOf(const std::array<uint8_t, kKeyLen>& k) {
+    static const char* d = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : k) { s += d[b >> 4]; s += d[b & 15]; }
+    return s;
+}
+
+static const Bytes kNew = {'n', 'e', 'w', ' ', 'p', 'a', 's', 's', 'w', 'o', 'r', 'd'};
+static const Bytes kThird = {'t', 'h', 'i', 'r', 'd'};
+static const Bytes kFourth = {'f', 'o', 'u', 'r', 't', 'h'};
+static const Bytes kFifth = {'f', 'i', 'f', 't', 'h'};
+
+static void TestArgon2() {
+    Bytes salt(16);
+    for (int i = 0; i < 16; i++) salt[i] = (uint8_t)i;
+    Bytes pw2 = {'c','o','r','r','e','c','t',' ','h','o','r','s','e',' ','b','a','t','t','e','r','y',' ','s','t','a','p','l','e'};
+    Bytes pw3(64);
+    for (int i = 0; i < 64; i++) pw3[i] = (uint8_t)i;
+    // Reference values computed independently with argon2-cffi.
+    CHECK(HexOf(DeriveKeyArgon2id(Bytes{'p','a','s','s','w','o','r','d'}, salt.data(), 16, {1024, 2, 1})) ==
+              "5f6267928b0fbeb0c97a7da3950f5327928d74067551ac1e82a0ad57b43f3583", "Argon2id test vector 1");
+    CHECK(HexOf(DeriveKeyArgon2id(pw2, salt.data(), 16, {8192, 3, 1})) ==
+              "947312f62e4ac86f63c9b622f147b0061846739f53dd00f2d2236cd03db413ac", "Argon2id test vector 2");
+    CHECK(HexOf(DeriveKeyArgon2id(pw3, salt.data(), 16, {1024, 1, 2})) ==
+              "492be792bcc90a73506127e66dd87a85e61c9e06a3e0da488109603ebc74f2aa", "Argon2id test vector 3 (2 lanes)");
+
+    CHECK(!ValidArgon2Params({4, 1, 1}) && !ValidArgon2Params({1024, 0, 1}) && !ValidArgon2Params({1024, 1, 0}) &&
+          !ValidArgon2Params({kArgonMaxMemoryKib + 1, 1, 1}) && !ValidArgon2Params({1024, kArgonMaxIterations + 1, 1}) &&
+          !ValidArgon2Params({1024, 1, kArgonMaxLanes + 1}) && ValidArgon2Params({262144, 3, 1}),
+          "Argon2 parameter limits");
+    bool threw = false;
+    try { DeriveKeyArgon2id(pw2, salt.data(), 16, {4, 1, 1}); } catch (...) { threw = true; }
+    CHECK(threw, "Argon2 rejects invalid settings");
+}
+
+static void TestV3Format() {
+    fs::path in = g_dir / "v3.bin", enc = g_dir / "v3.enc", enc2 = g_dir / "v3b.enc";
+    Bytes data = RandomData(150000, 21);
+    WriteAll(in, data);
+    CHECK(Enc(kSecret, in, enc) && Enc(kSecret, in, enc2), "encrypt the same file twice");
+    Bytes a = ReadAll(enc), b = ReadAll(enc2);
+    CHECK(a.size() > 370 && std::memcmp(a.data(), "SVLT", 4) == 0 && a[4] == 3, "v3 header marker and version");
+    CHECK(a[26] == 1 && a[26 + 86] == 0 && a[26 + 172] == 0 && a[26 + 258] == 0, "one Argon2id slot, three unused");
+    CHECK(std::memcmp(a.data() + 10, b.data() + 10, 16) != 0, "each file gets its own file id");
+    CHECK(std::memcmp(a.data() + 26 + 38, b.data() + 26 + 38, 48) != 0, "each file gets its own file key");
+    CHECK(std::memcmp(a.data() + 370, b.data() + 370, 100) != 0, "same data encrypts differently each time");
+}
+
+static void TestChangePassword() {
+    fs::path in = g_dir / "cp.bin", enc = g_dir / "cp.enc", dec = g_dir / "cp.dec";
+    Bytes data = RandomData(200000, 31);
+    WriteAll(in, data);
+    CHECK(Enc(kSecret, in, enc), "encrypt for password change");
+    Bytes before = ReadAll(enc);
+
+    OpResult r = ChangeSecret(kSecret, kNew, enc);
+    CHECK(r.ok, "change password succeeds");
+    Bytes after = ReadAll(enc);
+    CHECK(after.size() == before.size(), "file size is unchanged");
+    CHECK(std::equal(after.begin() + 370, after.end(), before.begin() + 370), "the encrypted data is byte-for-byte untouched");
+    CHECK(std::equal(after.begin(), after.begin() + 26, before.begin()), "the fixed header is untouched");
+    CHECK(after != before, "the key slots changed");
+    CHECK(!Dec(kSecret, enc, dec), "the old password no longer works");
+    {   // switching the old slot's in-use byte back on must not revive the old password
+        Bytes revived = after;
+        revived[26] = 1;
+        WriteAll(g_dir / "cp_revived.enc", revived);
+        CHECK(!Dec(kSecret, g_dir / "cp_revived.enc", dec), "the old key material is scrubbed, not just switched off");
+        CHECK(Dec(kNew, g_dir / "cp_revived.enc", dec), "the new password still works on that file");
+    }
+    CHECK(Dec(kNew, enc, dec) && ReadAll(dec) == data, "the new password decrypts the original data");
+
+    Bytes snap = ReadAll(enc);
+    OpResult bad = ChangeSecret(kWrong, kSecret, enc);
+    CHECK(!bad.ok && ReadAll(enc) == snap, "a wrong current password changes nothing");
+
+    // a key file works as the new secret
+    Bytes keyfile = RandomBytes(64);
+    CHECK(ChangeSecret(kNew, keyfile, enc).ok && Dec(keyfile, enc, dec) && !Dec(kNew, enc, dec), "switch from a password to a key file");
+
+    // older formats are refused and left alone
+    fs::path v2 = g_dir / "cp_v2.enc";
+    WriteAll(v2, MakeLegacyV2(RandomData(1000, 4)));
+    Bytes v2snap = ReadAll(v2);
+    OpResult old = ChangeSecret(kSecret, kNew, v2);
+    CHECK(!old.ok && old.message.find("older") != std::string::npos && ReadAll(v2) == v2snap, "v2 files are refused and unchanged");
+    fs::path v1 = g_dir / "cp_v1.enc";
+    WriteAll(v1, MakeLegacyV1(RandomData(1000, 5)));
+    CHECK(!ChangeSecret(kSecret, kNew, v1).ok, "v1 files are refused");
+    CHECK(!ChangeSecret(kSecret, kNew, g_dir / "no_such_file.enc").ok, "a missing file is refused");
+}
+
+static void TestKeySlots() {
+    fs::path in = g_dir / "ks.bin", enc = g_dir / "ks.enc", dec = g_dir / "ks.dec";
+    Bytes data = RandomData(80000, 41);
+    WriteAll(in, data);
+    CHECK(Enc(kSecret, in, enc), "encrypt for key slot tests");
+
+    CHECK(AddKeySlot(kSecret, kNew, enc).ok, "add a second password");
+    CHECK(Dec(kSecret, enc, dec) && Dec(kNew, enc, dec) && ReadAll(dec) == data, "both passwords unlock the file");
+    FileInfo two = InspectFile(enc);
+    CHECK(two.key_slots == 2, "inspect reports two key slots");
+
+    CHECK(!RemoveKeySlot(kWrong, enc).ok, "removing with a wrong secret fails");
+    CHECK(RemoveKeySlot(kNew, enc).ok, "remove the second password");
+    CHECK(!Dec(kNew, enc, dec) && Dec(kSecret, enc, dec), "only the first password remains");
+    {   // same for a removed slot (it was the second one)
+        Bytes b = ReadAll(enc);
+        b[26 + 86] = 1;
+        WriteAll(g_dir / "ks_revived.enc", b);
+        CHECK(!Dec(kNew, g_dir / "ks_revived.enc", dec), "a removed password cannot be revived by flipping a byte");
+    }
+    CHECK(!RemoveKeySlot(kSecret, enc).ok && Dec(kSecret, enc, dec), "the only slot cannot be removed");
+
+    CHECK(AddKeySlot(kSecret, kNew, enc).ok && AddKeySlot(kSecret, kThird, enc).ok && AddKeySlot(kSecret, kFourth, enc).ok,
+          "fill all four slots");
+    OpResult full = AddKeySlot(kSecret, kFifth, enc);
+    CHECK(!full.ok && full.message.find("4") != std::string::npos, "a fifth slot is refused");
+    CHECK(Dec(kFourth, enc, dec) && Dec(kThird, enc, dec) && Dec(kNew, enc, dec) && Dec(kSecret, enc, dec), "all four unlock the file");
+
+    // all slots in use: changing a password replaces its slot in place
+    CHECK(ChangeSecret(kThird, kFifth, enc).ok, "change a password when every slot is used");
+    CHECK(Dec(kFifth, enc, dec) && !Dec(kThird, enc, dec) && Dec(kSecret, enc, dec) && ReadAll(dec) == data,
+          "the replaced slot works and the others are intact");
+}
+
+static void TestSlotTampering() {
+    fs::path in = g_dir / "st.bin", enc = g_dir / "st.enc", other = g_dir / "st_other.enc", mod = g_dir / "st.mod", dec = g_dir / "st.dec";
+    Bytes data = RandomData(70000, 51);
+    WriteAll(in, data);
+    CHECK(Enc(kSecret, in, enc) && Enc(kSecret, in, other), "encrypt for slot tamper tests");
+    Bytes good = ReadAll(enc), foreign = ReadAll(other);
+
+    auto rejects = [&](const Bytes& b, const char* what) {
+        WriteAll(mod, b);
+        fs::remove(dec);
+        CHECK(!Dec(kSecret, mod, dec) && !fs::exists(dec), what);
+    };
+    { Bytes b = good; b[26 + 38 + 3] ^= 1; rejects(b, "tamper: the wrapped key"); }
+    { Bytes b = good; b[26 + 4] ^= 1; rejects(b, "tamper: the memory setting of the slot"); }
+    { Bytes b = good; b[26 + 9] ^= 1; rejects(b, "tamper: the lane count of the slot"); }
+    { Bytes b = good; b[26 + 12] ^= 1; rejects(b, "tamper: the slot salt"); }
+    { Bytes b = good; b[10] ^= 1; rejects(b, "tamper: the file id"); }
+    { Bytes b = good; b[7] ^= 1; rejects(b, "tamper: the chunk size"); }
+    { Bytes b = good; std::memcpy(b.data() + 26, foreign.data() + 26, 86); rejects(b, "a slot copied from another file is rejected"); }
+    { Bytes b = good; std::memcpy(b.data() + 26 + 86, b.data() + 26, 86); b[26] = 0; rejects(b, "a slot moved to another position is rejected"); }
+
+    // an absurd memory request is refused up front instead of trying to allocate it
+    {
+        Bytes b = good;
+        b[26 + 1] = 0x7F; b[26 + 2] = 0xFF; b[26 + 3] = 0xFF; b[26 + 4] = 0xFF;
+        WriteAll(mod, b);
+        VaultJob j; DecryptFile(kSecret, mod, dec, j);
+        CHECK(!j.ok.load() && j.result_text.find("limit") != std::string::npos, "an oversized key setting is refused with a clear message");
+    }
+
+    // damage to slots that are not the one in use must not block it
+    { Bytes b = good; b[26 + 86] = 1; for (int i = 1; i < 86; i++) b[26 + 86 + i] = (uint8_t)(i * 7);
+      WriteAll(mod, b);
+      CHECK(Dec(kSecret, mod, dec) && ReadAll(dec) == data, "a damaged extra slot does not block the working one"); }
+    { Bytes b = good; for (int i = 1; i < 86; i++) b[26 + 172 + i] = (uint8_t)(i * 11);  // unused slot, garbage body
+      WriteAll(mod, b);
+      CHECK(Dec(kSecret, mod, dec), "garbage in an unused slot is ignored"); }
+
+    // simulate an interrupted password change: a half-written new slot (id byte not yet set) is harmless
+    { Bytes b = good; for (int i = 1; i < 86; i++) b[26 + 86 + i] = (uint8_t)(255 - i);
+      WriteAll(mod, b);
+      CHECK(Dec(kSecret, mod, dec) && ReadAll(dec) == data, "a half-written new slot leaves the old password working"); }
+}
+
+static void TestLegacyV2Compat() {
+    Bytes data = RandomData(150000, 61);
+    fs::path enc = g_dir / "v2.enc", dec = g_dir / "v2.dec";
+    WriteAll(enc, MakeLegacyV2(data));
+    VaultJob j; DecryptFile(kSecret, enc, dec, j);
+    CHECK(j.ok.load() && ReadAll(dec) == data, "a v2 file still decrypts");
+    CHECK(j.result_text.find("v2") != std::string::npos, "the result mentions that it was an older file");
+    FileInfo info = InspectFile(enc);
+    CHECK(info.version == 2 && info.structure_ok && info.chunks == 3, "inspect recognises a v2 file");
+    VaultJob v; VerifyFile(kSecret, enc, v);
+    CHECK(v.ok.load(), "a v2 file verifies");
+    Bytes bad = ReadAll(enc);
+    bad[bad.size() - 5] ^= 1;
+    WriteAll(g_dir / "v2bad.enc", bad);
+    CHECK(!Dec(kSecret, g_dir / "v2bad.enc", dec), "a tampered v2 file is rejected");
+}
+
+static void TestTextFormats() {
+    std::string enc = EncryptText(kSecret, "hello vault");
+    Bytes raw = Base64Decode(enc);
+    CHECK(raw.size() > 42 && std::memcmp(raw.data(), "SVTX", 4) == 0 && raw[4] == 2, "new text payloads carry a version header");
+    CHECK(DecryptText(kSecret, enc) == "hello vault", "new text format round trips");
+    CHECK(EncryptText(kSecret, "hello vault") != enc, "text encrypts differently each time");
+
+    // the older salt|nonce|ciphertext format (PBKDF2) is still readable
+    Bytes salt = RandomBytes(kSaltLen), nonce = RandomBytes(kNonceLen);
+    auto key = DeriveKey(kSecret, salt.data(), salt.size());
+    std::string msg = "an older message";
+    Bytes ct = AesGcmEncrypt(key, nonce.data(), reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    Bytes legacy = salt;
+    legacy.insert(legacy.end(), nonce.begin(), nonce.end());
+    legacy.insert(legacy.end(), ct.begin(), ct.end());
+    CHECK(DecryptText(kSecret, Base64Encode(legacy)) == msg, "the older text format still decrypts");
+
+    auto throws = [&](const Bytes& payload, const Bytes& secret) {
+        try { DecryptText(secret, Base64Encode(payload)); } catch (...) { return true; }
+        return false;
+    };
+    { Bytes b = raw; b[8] ^= 1; CHECK(throws(b, kSecret), "tamper: the text's memory setting"); }
+    { Bytes b = raw; b[20] ^= 1; CHECK(throws(b, kSecret), "tamper: the text's salt"); }
+    { Bytes b = raw; b.back() ^= 1; CHECK(throws(b, kSecret), "tamper: the text's ciphertext"); }
+    { Bytes b = raw; b[5] = 0x7F; b[6] = 0xFF; b[7] = 0xFF; b[8] = 0xFF; CHECK(throws(b, kSecret), "an oversized text key setting is refused"); }
+    CHECK(throws(raw, kWrong), "a wrong password is rejected for text");
+}
+
+static void TestDefaultKdf() {
+    Argon2Params small = DefaultKdfParams();
+    SetDefaultKdfParams(Argon2Params{});  // the real defaults: 256 MiB, 3 passes
+    fs::path in = g_dir / "dk.bin", enc = g_dir / "dk.enc", dec = g_dir / "dk.dec";
+    Bytes data = RandomData(5000, 71);
+    WriteAll(in, data);
+    CHECK(Enc(kSecret, in, enc) && Dec(kSecret, enc, dec) && ReadAll(dec) == data, "round trip with the real default key settings");
+    FileInfo info = InspectFile(enc);
+    CHECK(info.kdf.memory_kib == 262144 && info.kdf.iterations == 3 && info.kdf.lanes == 1, "inspect reports the real default settings");
+    SetDefaultKdfParams(small);
+}
+
+static void TestLaunchArgsAndShell() {
+    using launchargs::Action; using launchargs::Parse;
+    CHECK(Parse({"x.exe"}).action == Action::None, "no arguments means no request");
+    launchargs::Request e = Parse({"x.exe", "--encrypt", "C:\\a b\\c.txt"});
+    CHECK(e.action == Action::Encrypt && e.path == "C:\\a b\\c.txt", "--encrypt with a path containing spaces");
+    CHECK(Parse({"x.exe", "--decrypt", "p.enc"}).action == Action::Decrypt, "--decrypt");
+    launchargs::Request o = Parse({"x.exe", "C:\\file.enc"});
+    CHECK(o.action == Action::Open && o.path == "C:\\file.enc", "a bare path (double-click)");
+    CHECK(Parse({"x.exe", "--unknown", "--decrypt", "p"}).path == "p", "unknown options are ignored");
+    CHECK(Parse({"x.exe", "--encrypt"}).action == Action::None, "an option with no path is ignored");
+    CHECK(Parse({"x.exe", "--encrypt", "-weird.txt"}).path == "-weird.txt", "a path that starts with a dash is kept");
+    CHECK(Parse({"x.exe", "first", "second"}).path == "first", "the first path wins");
+
+    const std::wstring exe = L"C:\\Program Files\\Secure Vault\\securevault.exe";
+    auto values = shellint::BuildValues(exe, L"SecureVault", L"Secure Vault");
+    CHECK(values.size() == 11, "the expected number of registry values");
+    bool commandsQuoted = true, hasEncrypt = false, hasDecrypt = false, enc = false, dirVerb = false;
+    for (const auto& v : values) {
+        if (v.key.size() >= 8 && v.key.compare(v.key.size() - 8, 8, L"\\command") == 0) {
+            if (v.data.rfind(L"\"" + exe + L"\" ", 0) != 0 || v.data.find(L"\"%1\"") == std::wstring::npos) commandsQuoted = false;
+            if (v.data.find(L"--encrypt") != std::wstring::npos) hasEncrypt = true;
+            if (v.data.find(L"--decrypt") != std::wstring::npos) hasDecrypt = true;
+        }
+        if (v.key == L".enc" && v.name.empty() && v.data == L"SecureVault.EncryptedFile") enc = true;
+        if (v.key == L"Directory\\shell\\SecureVault.Encrypt") dirVerb = true;
+    }
+    CHECK(commandsQuoted, "every command quotes the program path and the file argument");
+    CHECK(hasEncrypt && hasDecrypt, "both encrypt and decrypt commands exist");
+    CHECK(enc, ".enc is associated with the program");
+    CHECK(dirVerb, "folders get a menu entry");
+    CHECK(shellint::KeysToRemove(L"SecureVault").size() == 3, "three keys are removed on uninstall");
+    auto slh = shellint::BuildValues(L"C:\\x\\slh.exe", L"SLH", L"SLH");
+    CHECK(slh[0].key == L"*\\shell\\SLH.Encrypt", "another app id gets its own keys");
 }
 
 static void TestCommaPaths() {
@@ -418,11 +710,21 @@ static void TestSettings() {
 }
 
 int main() {
+    SetDefaultKdfParams(Argon2Params{1024, 1, 1});  // fast settings for the many round trips below
     std::random_device rd;
     g_dir = fs::temp_directory_path() / ("svtests_" + std::to_string(rd()));
     fs::create_directories(g_dir);
 
     TestPathCleaning();
+    TestLaunchArgsAndShell();
+    TestArgon2();
+    TestV3Format();
+    TestChangePassword();
+    TestKeySlots();
+    TestSlotTampering();
+    TestLegacyV2Compat();
+    TestTextFormats();
+    TestDefaultKdf();
     TestSettings();
     TestCommaPaths();
     TestOutputNames();

@@ -6,14 +6,17 @@ This document says what that protects against and what it doesn't.
 ## What it protects against
 
 - **Someone who gets the encrypted file but not your password or key file.**
-  Contents are encrypted with AES-256-GCM. The key is derived from your
-  password with PBKDF2-HMAC-SHA256 (600,000 iterations) and a random 16-byte
-  salt, so every file has a different key.
+  Contents are encrypted with AES-256-GCM using a random key that is unique to
+  each file. That file key is stored in the file's header, encrypted under a key
+  derived from your password with Argon2id (256 MiB of memory, 3 passes, random
+  16-byte salt).
 - **Tampering.** Every chunk is authenticated. Changing, reordering,
   duplicating, or removing chunks, cutting the file short, appending data, or
   editing the header makes decryption fail.
-- **Guessing at scale.** The iteration count slows password guessing, but it
-  can't save a weak password. Use a long passphrase or a key file.
+- **Guessing at scale.** Argon2id is memory-hard, so every guess costs an attacker
+  256 MiB of memory as well as time, which makes guessing on GPUs and custom
+  hardware much more expensive than with PBKDF2. It still can't save a weak
+  password. Use a long passphrase or a key file.
 
 ## What it does not protect against
 
@@ -26,19 +29,34 @@ This document says what that protects against and what it doesn't.
   encrypted file are visible. Folder encryption hides the names inside the
   archive, but not the archive's size.
 - **Weak passwords.** Offline guessing is slowed, not prevented.
+- **Old copies after a password change.** Changing a password rewrites only the
+  header. The file key and the encrypted data stay the same. Anyone who kept a
+  copy of the file from before the change (a backup, a synced folder, an email
+  attachment) can still open that copy with the old password. Retired key slots
+  in the file you changed are overwritten with random bytes, but this is best
+  effort on SSDs and copy-on-write filesystems, the same as shredding. If an old
+  password may have been exposed, decrypt the file and encrypt it again, which
+  creates a new file key, and delete the old copies.
 - **Secure deletion.** Shredding overwrites a file's contents once or a few
   times. On SSDs, journaling or copy-on-write filesystems, and synced folders,
   old copies of the data can survive. It is best effort, not a guarantee.
 - **Password recovery.** There is none. Lose the password or key file and the
   data is gone.
-- **Memory hygiene.** Keys and passwords are not locked in memory or reliably
-  wiped after use. Auto-lock clears the on-screen password and text, but copies
-  may remain in memory, the pagefile, or crash dumps.
+- **Memory hygiene.** Keys are wiped after use on a best-effort basis, but they
+  and your passwords are not locked in memory. Auto-lock clears the on-screen
+  password and text, but copies may remain in memory, the pagefile, or crash
+  dumps. Argon2id also needs 256 MiB of working memory while it runs.
 - **Clipboard.** A copied generated password is cleared after 30 seconds only if
   the clipboard still holds it. Clipboard history tools (such as Win+V) may keep
   their own copy.
 - **Key files.** A key file is only as secret as the file. Anyone who has a copy
   can decrypt. Losing it loses the data.
+- **Compatibility.** Files made by version 2.0 or newer cannot be opened by
+  older versions. Older files can still be opened by this version.
+- **Explorer integration.** The optional right-click menu only passes a file
+  path to the program. You still type the password in the window, so no secret
+  is ever put on a command line. It writes per-user registry entries and needs
+  no administrator rights.
 - **Command line.** Passwords are accepted only from a hidden prompt, an
   environment variable, standard input, or a key file, never as an argument.
   Environment variables are visible to other processes running as the same user.
@@ -48,26 +66,57 @@ This document says what that protects against and what it doesn't.
 No independent security review has been done. Treat it as a hobby project and
 don't use it as the only copy of important data.
 
-## File format (v2)
+## File format (v3, written by version 2.0 and newer)
 
 ```
-header (25 bytes):  "SVLT" | version=0x02 | chunk_size u32 BE | salt (16)
-chunk, repeated:    u32 BE word | AES-256-GCM ciphertext + 16-byte tag
-                    word = (final_flag << 31) | ciphertext_length
+fixed header (26 bytes): "SVLT" | version=0x03 | 0x00 | chunk_size u32 BE | file_id (16 random bytes)
+4 key slots (86 bytes each, 344 in total), so the whole header is 370 bytes.
+  slot: kdf_id u8 (0 = unused, 1 = Argon2id) | memory KiB u32 BE | iterations u32 BE | lanes u8
+        | salt (16) | nonce (12) | wrapped file key (32 bytes encrypted + 16-byte tag)
+chunk, repeated:         u32 BE word | AES-256-GCM ciphertext + 16-byte tag
+                         word = (final_flag << 31) | ciphertext_length
 ```
 
-- Key = PBKDF2-HMAC-SHA256(password or key file bytes, salt, 600,000).
-- Nonce = 4 zero bytes followed by the chunk index as a 64-bit big-endian
-  counter. This is safe because each file has its own random salt, so its own
-  key.
-- Associated data for every chunk = the whole header plus one byte for the
-  final flag.
+- **File key (FK):** 32 random bytes, unique to each file. It encrypts the chunks.
+- **Slot key (KEK):** Argon2id(password or key file bytes, the slot's salt, the
+  slot's settings), 256 bits. The Argon2 settings are stored in each slot, so
+  files keep working if the defaults are raised later. Settings outside safe
+  limits (memory 8 KiB to 1 GiB, 1 to 10 passes, 1 to 4 lanes) are rejected, so
+  a crafted file cannot make the program use huge amounts of memory or time.
+- **Slot wrap:** the FK is encrypted with AES-256-GCM under the KEK. The
+  associated data is the fixed header, the slot's index, and the slot's first 26
+  bytes (the Argon2 settings and salt).
+- **Chunk nonce:** 4 zero bytes followed by the chunk index as a 64-bit
+  big-endian counter. This is safe because every file has its own random FK.
+- **Chunk associated data:** the fixed header plus one byte for the final flag.
+  It deliberately does not cover the key slots. That is what allows a password
+  to be changed by rewriting the slots alone, without touching the data.
 - A valid file has exactly one final chunk, and it is the last chunk. Empty
   files are stored as a single empty final chunk.
+- Changing a password writes the new slot, proves the new key unlocks it, and
+  only then retires the old one. A slot is written body first and its `kdf_id`
+  byte last, so an interrupted change leaves either the old slot or an unused
+  one, never a half-valid slot. Retired slots are overwritten with random bytes.
+- The format has room for up to 4 passwords or key files per file. The library
+  can add and remove slots. The app currently offers changing the password only.
 - Folders are packed into a simple archive (relative path, size, bytes per
   file) and then encrypted as one file. Paths that are absolute or contain
   `..` are rejected on extraction.
-- Text is stored as base64 of `salt (16) | nonce (12) | ciphertext | tag`,
-  with a random nonce.
-- Files from v1.0 (no header, no ordering protection) can still be decrypted.
-  Re-encrypt them to get the v2 protections.
+
+### Text format (SVTX v2)
+
+Base64 of: `"SVTX" | 0x02 | memory KiB u32 | iterations u32 | lanes u8 | salt (16)`
+(a 30-byte prefix), then `nonce (12) | AES-256-GCM ciphertext + tag`. The prefix
+is authenticated, so changing the settings makes decryption fail. The key is
+Argon2id of the password and the salt.
+
+### Older formats (still readable)
+
+- **File v2** (written by SecureVault 1.x): a 25-byte header (`SVLT`, version
+  0x02, chunk size, 16-byte salt). The chunk key comes straight from the password
+  using PBKDF2-HMAC-SHA256 (600,000 iterations), with no key slots. Each chunk's
+  associated data is the whole header plus the final flag.
+- **File v1** (no header, no ordering protection) and the **older text format**
+  (`salt | nonce | ciphertext | tag`, PBKDF2) can also be decrypted.
+- Re-encrypt older files to get the v3 protections. Changing a password
+  requires a v3 file.

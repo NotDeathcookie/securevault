@@ -32,7 +32,7 @@ Not security bugs: weak passwords, losing a key file, plaintext copies you made 
 
 ## Supported versions
 
-Only the latest release gets fixes. Older files stay readable by newer versions.
+Only the latest release gets fixes. Older files stay readable by newer versions, but files made by version 2.0 or newer cannot be opened by older versions.
 
 ## No audit
 

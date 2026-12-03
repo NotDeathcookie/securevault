@@ -191,8 +191,16 @@
         <p>Authenticated encryption — a wrong password or tampered data is detected, not silently turned into garbage.</p>
       </div>
       <div class="feature-card">
-        <h3>PBKDF2 key derivation</h3>
-        <p>600,000 iterations of PBKDF2-HMAC-SHA256 with a fresh random salt for every file.</p>
+        <h3>Argon2id key derivation</h3>
+        <p>A memory-hard function (256&nbsp;MiB, 3 passes) with a fresh random salt for every file, so guessing passwords is far more expensive than with older methods.</p>
+      </div>
+      <div class="feature-card">
+        <h3>Change a password instantly</h3>
+        <p>Each file has its own random key, locked by your password. Changing the password rewrites only a small header, so even a huge file takes no time.</p>
+      </div>
+      <div class="feature-card">
+        <h3>Right-click menu</h3>
+        <p>&ldquo;Encrypt with SecureVault&rdquo; in Windows Explorer, and double-click a .enc file to decrypt it. Optional, and no administrator rights needed.</p>
       </div>
       <div class="feature-card">
         <h3>Password or key file</h3>
@@ -226,11 +234,24 @@
   <div class="wrap">
     <h2 class="section-title">How it works</h2>
     <p class="how-list">
-      Every file starts with a small header and a random 16-byte salt, then a
-      series of AES-256-GCM chunks. Each chunk is authenticated together with
-      the header and its position in the file, and the last chunk is marked as
-      final — so changing, removing, reordering, or appending chunks makes
-      decryption fail. Text uses a simpler single-message layout, base64-encoded.
+      Every file gets its own random 256-bit <b>file key</b>, which encrypts the
+      data in AES-256-GCM chunks. That file key is stored in the file's header,
+      locked under a key made from your password or key file with
+      <b>Argon2id</b>. The header has room for four of these locked copies
+      (&ldquo;key slots&rdquo;).
+      <br><br>
+      Because the data is encrypted with the file key and not with the password
+      directly, <b>changing a password only rewrites the 370-byte header</b>.
+      The encrypted data is never touched. The old slot is overwritten with
+      random bytes. Note that anyone who kept a copy of the file from before the
+      change can still open that copy with the old password.
+      <br><br>
+      Each chunk is authenticated together with the fixed part of the header and
+      its position in the file, and the last chunk is marked as final &mdash; so
+      changing, removing, reordering, or appending chunks makes decryption fail.
+      Text uses a simpler single-message layout, base64-encoded, with the same
+      Argon2id key derivation. Files from older versions can still be opened, but
+      files made by 2.0 and newer cannot be opened by older versions.
       <br><br>
       <b>Folders</b> get packed into a small custom archive — relative
       path, size, and bytes for every file — which then gets encrypted the

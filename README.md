@@ -10,13 +10,15 @@ An open-source desktop app for encrypting text, files, and folders, with secure 
 
 - **Encrypt and decrypt** text, single files, and whole folders
 - **AES-256-GCM** authenticated encryption, so a wrong password or tampered data is detected rather than silently producing garbage
-- **PBKDF2-HMAC-SHA256** key derivation (600,000 iterations) with a random salt per file
+- **Argon2id** key derivation (256 MiB, 3 passes), which makes password guessing much more expensive than older methods, with a random salt for every file
+- **Change a password instantly**: each file has its own random key, locked by your password. Changing the password rewrites only a 370-byte header, so it takes no time even for a huge file
 - **Password or key file**: unlock with a passphrase, or use any file as the key
 - **Secure shred**: overwrite files or folders with random data (1 to 5 passes) before deleting
 - **File hashing**: SHA-256, SHA-512, SHA-384, SHA-1, MD5
 - **Private mode**: masks the password field and hides the activity log
 - **Drag and drop**: drop a file or folder on the window and the path box fills in (on the Home tab it also picks the right mode, and decrypt for `.enc` files; on the Tools tab it goes to Inspect or Hash)
 - **Remembers your settings**: auto-lock time, Private mode, hash algorithm, shred passes, and generator options (never passwords or text)
+- **Right-click menu (Windows)**: adds "Encrypt with SecureVault" to the Explorer menu of files and folders, and double-clicking a `.enc` file opens the app ready to decrypt. Turn it on or off in the **Manage** tab. No administrator rights needed
 - **Browse buttons** open the normal Windows file or folder picker, and paths pasted with quotes (Windows "Copy as path") work as they are
 - **Tamper detection**: removed, reordered, duplicated, or appended chunks are rejected, not just flipped bits
 - **Password and passphrase generator**: random passwords (choose length and character types) or passphrases from a 2048-word list, with an entropy estimate; a copied password is cleared from the clipboard after 30 seconds
@@ -24,6 +26,7 @@ An open-source desktop app for encrypting text, files, and folders, with secure 
 - **Inspect and verify**: see an encrypted file's format and whether it is complete without a password, or check every chunk with one
 - **Auto-lock**: clears the password and any text on screen after a chosen idle time (off, 1, 5, 15, or 30 minutes)
 - **Command line**: `securevault-cli` does all of this from a terminal, for scripts and automation
+- Older files (version 1.x, PBKDF2) can still be opened
 - Large files are processed in 64 KB chunks on a background thread, with a live progress bar
 
 ## Download
@@ -60,6 +63,8 @@ Output naming:
 
 The original is never deleted automatically. Use the **Tools** tab to shred it once you've confirmed the encrypted copy works.
 
+To change a password, open the **Manage** tab, pick the encrypted file, enter the current and the new password (or key file), and click **CHANGE PASSWORD**. Also on that tab, **ADD TO MENU** installs the right-click entries. On Windows 11 they appear under *Show more options*. Choosing one only fills in the file in the app. You still type the password in the window.
+
 The **Tools** tab also has **Inspect / Verify** for encrypted files, and the **Generate** tab makes passwords, passphrases, and key files.
 
 ## Command line
@@ -69,6 +74,7 @@ securevault-cli encrypt  report.pdf                  # asks for a password (hidd
 securevault-cli decrypt  report.pdf.enc
 securevault-cli encrypt  photos --keyfile my.key     # a folder, with a key file
 securevault-cli verify   report.pdf.enc
+securevault-cli passwd   report.pdf.enc              # change the password or key file (asks for the old and new)
 securevault-cli inspect  report.pdf.enc              # format and completeness, no password needed
 securevault-cli hash     report.pdf --algo sha512
 securevault-cli shred    old-notes.txt --passes 3
@@ -76,11 +82,11 @@ securevault-cli genkey   my.key
 securevault-cli genpass  --length 24                 # or: --words 6
 ```
 
-Passwords are never accepted as command-line arguments, because they would end up in your shell history and the process list. Use the prompt, `--keyfile FILE`, `--password-env NAME`, or `--password-stdin`. Existing outputs are never overwritten unless you pass `--force`. Exit codes: 0 success, 1 failed, 2 usage error.
+Passwords are never accepted as command-line arguments, because they would end up in your shell history and the process list. Use the prompt, `--keyfile FILE`, `--password-env NAME`, or `--password-stdin`. For `passwd`, the new secret uses `--new-keyfile`, `--new-password-env`, or `--new-password-stdin`. Existing outputs are never overwritten unless you pass `--force`. Exit codes: 0 success, 1 failed, 2 usage error.
 
 ## Building from source
 
-Requirements: a C++17 compiler, CMake 3.16+, GLFW 3, and OpenGL. Linux and macOS also need OpenSSL. Windows does not, because it uses the operating system's built-in crypto (CNG).
+Requirements: a C++17 compiler and a C compiler (for the bundled Argon2 code), CMake 3.16+, GLFW 3, and OpenGL. Linux and macOS also need OpenSSL. Windows does not, because it uses the operating system's built-in crypto (CNG).
 
 **Linux (Debian/Ubuntu)**
 ```
@@ -114,8 +120,12 @@ The CMake file links the compiler runtime statically on Windows, so the resultin
 src/
   main.cpp                  UI and application state
   theme.hpp                 colors and styling
-  vault.hpp / vault.cpp     text, file, folder, hash, and shred logic
+  vault.hpp / vault.cpp     text, file, folder, key slot, hash, and shred logic
   vault_crypto.hpp          crypto interface
+  kdf_argon2.cpp            Argon2id key derivation (wraps third_party/argon2)
+  shellintegration.hpp/.cpp Windows Explorer right-click menu (per-user registry)
+  launchargs.hpp            reads --encrypt / --decrypt / PATH when started from Explorer
+  platform_args.hpp/.cpp    command-line arguments as UTF-8
   vault_crypto_openssl.cpp  Linux/macOS backend (OpenSSL)
   vault_crypto_win.cpp      Windows backend (CNG / bcrypt)
   pathutil.hpp              path clean-up (quotes, UTF-8)
@@ -127,13 +137,14 @@ src/
 tests/                      crypto and file format tests
 THREAT_MODEL.md             what it protects against, and the file format
 third_party/imgui/          Dear ImGui
+third_party/argon2/         Argon2 reference implementation
 original_python_source.py   the original Python prototype, kept for reference
 ```
 
 ## Technical details
 
-- **File format (v2):** a 25-byte header (`SVLT`, version, chunk size, 16-byte salt) followed by AES-256-GCM chunks. Each chunk is authenticated together with the header and its position, and the last chunk is marked as final, so truncation, reordering, and appended data are detected. Files from v1.0 can still be decrypted. Full details are in [THREAT_MODEL.md](THREAT_MODEL.md).
-- **Text format:** base64 of `salt (16) | nonce (12) | ciphertext | tag (16)`.
+- **File format (v3):** a 370-byte header (`SVLT`, version, chunk size, a random file ID, and four key slots) followed by AES-256-GCM chunks. A random 256-bit file key encrypts the data, and each used slot stores that key locked under Argon2id of a password or key file. Each chunk is authenticated together with the header and its position, and the last chunk is marked as final, so truncation, reordering, and appended data are detected. Files from versions 1.x can still be decrypted. Full details are in [THREAT_MODEL.md](THREAT_MODEL.md).
+- **Text format:** base64 of a 30-byte prefix (`SVTX`, version, Argon2id settings, salt), then `nonce (12) | ciphertext | tag (16)`.
 - **Folders** are packed into a simple custom archive (relative path, size, bytes for each file) and then encrypted like a single file. This is not a ZIP file.
 
 ## Limitations
@@ -141,6 +152,10 @@ original_python_source.py   the original Python prototype, kept for reference
 This is a hobby project and has **not been independently audited**. Don't rely on it as the only copy of anything important.
 
 - Secure shredding overwrites the file's contents, but on SSDs, journaling or copy-on-write filesystems, and synced folders (OneDrive, Dropbox), old copies of the data may still exist elsewhere. It is not a guarantee of unrecoverable deletion.
+- Files made by version 2.0 or newer cannot be opened by older versions of SecureVault.
+- Changing a password does not re-encrypt the data. Anyone who kept a copy of the file from before the change can still open that copy with the old password. If an old password may have been exposed, decrypt and encrypt the file again. See [THREAT_MODEL.md](THREAT_MODEL.md).
+- Argon2id uses 256 MiB of memory while unlocking a file.
+- The right-click menu is Windows only.
 - There is no password recovery. If you lose the password or key file, the data is gone.
 
 ## Security
@@ -153,4 +168,4 @@ Issues and pull requests are welcome.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Dear ImGui is bundled under its own MIT license (`third_party/imgui/LICENSE.txt`). The passphrase word list is the English list from [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt).
+MIT. See [LICENSE](LICENSE). Dear ImGui is bundled under its own MIT license (`third_party/imgui/LICENSE.txt`), and the Argon2 reference code under its own license (`third_party/argon2/LICENSE`). The passphrase word list is the English list from [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt).

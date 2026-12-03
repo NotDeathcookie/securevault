@@ -86,7 +86,9 @@ void DecryptFolder(const std::vector<uint8_t>& secret, const fs::path& archive,
 // and whether its structure is complete. Cannot tell if the data is genuine.
 struct FileInfo {
     bool readable = false;      // file could be opened and recognised
-    int version = 0;            // 2 = current format, 1 = legacy, 0 = unknown
+    int version = 0;            // 3 = current format, 2 and 1 = older, 0 = unknown
+    int key_slots = 0;          // v3: how many of the 4 key slots are in use
+    Argon2Params kdf;           // v3: the settings of the first used slot
     uint64_t file_size = 0;
     uint64_t chunks = 0;
     uint32_t chunk_size = 0;    // v2 only
@@ -98,6 +100,26 @@ FileInfo InspectFile(const fs::path& path);
 // Decrypts the whole file in memory-sized pieces and checks every chunk's
 // authentication tag, without writing anything. Result goes to job.SetResult().
 void VerifyFile(const std::vector<uint8_t>& secret, const fs::path& path, VaultJob& job);
+
+// The Argon2id settings used when new files and slots are created.
+Argon2Params DefaultKdfParams();
+void SetDefaultKdfParams(const Argon2Params& p);  // ignored if invalid; tests use small values
+
+struct OpResult {
+    bool ok;
+    std::string message;
+};
+
+// Changing who can unlock a v3 file. Only the 370-byte header is rewritten, so this is
+// instant for any file size and the encrypted data is never touched. Each call proves the
+// new key works before it removes the old one. v1 and v2 files must be re-encrypted first.
+OpResult ChangeSecret(const std::vector<uint8_t>& old_secret, const std::vector<uint8_t>& new_secret,
+                      const fs::path& file);
+// Adds a second password/key file (a v3 file has 4 slots).
+OpResult AddKeySlot(const std::vector<uint8_t>& existing_secret, const std::vector<uint8_t>& added_secret,
+                    const fs::path& file);
+// Removes the slot that `secret` unlocks (refused if it is the only one).
+OpResult RemoveKeySlot(const std::vector<uint8_t>& secret, const fs::path& file);
 
 std::string HashFile(const fs::path& path, HashAlgo algo, VaultJob& job);
 

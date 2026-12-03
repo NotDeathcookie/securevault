@@ -3,6 +3,7 @@
 //   securevault-cli encrypt <file|folder> [-o OUT] [auth] [--force]
 //   securevault-cli decrypt <file>        [-o OUT] [auth] [--force] [--folder]
 //   securevault-cli verify  <file>        [auth]
+//   securevault-cli passwd  <file>        [auth] [new-auth]
 //   securevault-cli inspect <file>
 //   securevault-cli hash    <file> [--algo sha256|sha512|sha384|sha1|md5]
 //   securevault-cli shred   <file|folder> [--passes N] [--yes]
@@ -10,6 +11,7 @@
 //   securevault-cli genpass [--length N] [--no-symbols] | [--words N]
 //
 // auth: --keyfile FILE | --password-env NAME | --password-stdin | (hidden prompt)
+// new-auth (passwd): --new-keyfile FILE | --new-password-env NAME | --new-password-stdin | (hidden prompt)
 // A password is never accepted as a command-line argument: it would end up in
 // shell history and in the process list.
 // Exit codes: 0 success, 1 operation failed, 2 usage error.
@@ -56,6 +58,8 @@ struct Options {
     std::string command;
     std::vector<std::string> positional;
     std::string keyfile, passwordEnv, output, algo = "sha256";
+    std::string newKeyfile, newPasswordEnv;
+    bool newPasswordStdin = false;
     bool passwordStdin = false, force = false, yes = false, folder = false, noSymbols = false;
     bool help = false;
     int passes = 2, length = 20, words = 0;
@@ -69,6 +73,7 @@ int Usage(const char* why = nullptr) {
         "  securevault-cli encrypt <file|folder> [-o OUT] [auth] [--force]\n"
         "  securevault-cli decrypt <file>        [-o OUT] [auth] [--force] [--folder]\n"
         "  securevault-cli verify  <file>        [auth]\n"
+        "  securevault-cli passwd  <file>        [auth] [new-auth]   (change the password or key file)\n"
         "  securevault-cli inspect <file>\n"
         "  securevault-cli hash    <file> [--algo sha256|sha512|sha384|sha1|md5]\n"
         "  securevault-cli shred   <file|folder> [--passes N] [--yes]\n"
@@ -78,6 +83,7 @@ int Usage(const char* why = nullptr) {
         "  --keyfile FILE        use a file as the key\n"
         "  --password-env NAME   read the password from an environment variable\n"
         "  --password-stdin      read the password from one line of standard input\n\n"
+        "new-auth (passwd only): --new-keyfile FILE | --new-password-env NAME | --new-password-stdin\n\n"
         "Exit codes: 0 success, 1 failed, 2 usage error.\n", kVersion);
     return 2;
 }
@@ -168,7 +174,7 @@ bool ReadKeyFile(const std::string& path, Bytes& out, std::string& err) {
     return true;
 }
 
-bool GetSecret(const Options& o, bool confirm, Bytes& secret, std::string& err) {
+bool GetSecret(const Options& o, bool confirm, Bytes& secret, std::string& err, const char* label = "Password") {
     int sources = (!o.keyfile.empty()) + (!o.passwordEnv.empty()) + (o.passwordStdin ? 1 : 0);
     if (sources > 1) { err = "Choose only one of --keyfile, --password-env, --password-stdin."; return false; }
 
@@ -187,7 +193,7 @@ bool GetSecret(const Options& o, bool confirm, Bytes& secret, std::string& err) 
             err = "No password source. Use --keyfile, --password-env, or --password-stdin.";
             return false;
         }
-        std::fprintf(stderr, "Password: ");
+        std::fprintf(stderr, "%s: ", label);
         std::fflush(stderr);
         if (!ReadHidden(pw)) { err = "Could not read the password."; return false; }
         if (confirm) {
@@ -292,6 +298,54 @@ int CmdDecrypt(const Options& o) {
     std::printf("Decrypted: %s\n", out.c_str());
     if (msg.find("legacy v1") != std::string::npos)
         std::fprintf(stderr, "Note: this is a legacy v1 file. Re-encrypt it to get tamper protection.\n");
+    return 0;
+}
+
+bool GetNewSecret(const Options& o, Bytes& secret, std::string& err) {
+    int sources = (!o.newKeyfile.empty()) + (!o.newPasswordEnv.empty()) + (o.newPasswordStdin ? 1 : 0);
+    if (sources > 1) { err = "Choose only one of --new-keyfile, --new-password-env, --new-password-stdin."; return false; }
+    if (!o.newKeyfile.empty()) return ReadKeyFile(o.newKeyfile, secret, err);
+
+    std::string pw;
+    if (!o.newPasswordEnv.empty()) {
+        bool found = false;
+        pw = GetEnvUtf8(o.newPasswordEnv, found);
+        if (!found) { err = "Environment variable " + o.newPasswordEnv + " is not set."; return false; }
+    } else if (o.newPasswordStdin) {
+        if (!std::getline(std::cin, pw)) { err = "No new password on standard input."; return false; }
+        while (!pw.empty() && (pw.back() == '\r' || pw.back() == '\n')) pw.pop_back();
+    } else {
+        if (!StdinIsTty()) {
+            err = "No source for the new password. Use --new-keyfile, --new-password-env, or --new-password-stdin.";
+            return false;
+        }
+        std::fprintf(stderr, "New password: ");
+        std::fflush(stderr);
+        if (!ReadHidden(pw)) { err = "Could not read the new password."; return false; }
+        std::fprintf(stderr, "Repeat new password: ");
+        std::fflush(stderr);
+        std::string again;
+        if (!ReadHidden(again) || again != pw) { err = "The new passwords do not match."; return false; }
+    }
+    if (pw.empty()) { err = "The new password is empty."; return false; }
+    secret.assign(pw.begin(), pw.end());
+    return true;
+}
+
+int CmdPasswd(const Options& o) {
+    if (o.positional.size() != 1) return Usage("passwd needs exactly one file.");
+    std::string in = pathutil::CleanPath(o.positional[0]);
+    std::string err;
+    Bytes oldSecret, newSecret;
+    if (!GetSecret(o, false, oldSecret, err, "Current password")) return Fail(err);
+    if (!GetNewSecret(o, newSecret, err)) return Fail(err);
+    std::string msg;
+    bool ok = RunJob([&](vault::VaultJob& j) {
+        vault::OpResult r = vault::ChangeSecret(oldSecret, newSecret, pathutil::ToPath(in));
+        j.SetResult(r.ok, r.message);
+    }, "Changing password", msg);
+    if (!ok) return Fail(msg);
+    std::printf("%s\n", msg.c_str());
     return 0;
 }
 
@@ -414,6 +468,9 @@ int RealMain(const std::vector<std::string>& args) {
         };
         if (a == "--keyfile") { if (!value(o.keyfile)) return Usage("--keyfile needs a value."); }
         else if (a == "--password-env") { if (!value(o.passwordEnv)) return Usage("--password-env needs a name."); }
+        else if (a == "--new-keyfile") { if (!value(o.newKeyfile)) return Usage("--new-keyfile needs a value."); }
+        else if (a == "--new-password-env") { if (!value(o.newPasswordEnv)) return Usage("--new-password-env needs a name."); }
+        else if (a == "--new-password-stdin") o.newPasswordStdin = true;
         else if (a == "-o" || a == "--output") { if (!value(o.output)) return Usage("-o needs a value."); }
         else if (a == "--algo") { if (!value(o.algo)) return Usage("--algo needs a value."); }
         else if (a == "--passes") { if (!intValue(o.passes)) return Usage("--passes needs a number."); }
@@ -434,6 +491,7 @@ int RealMain(const std::vector<std::string>& args) {
     if (o.command == "encrypt") return CmdEncrypt(o);
     if (o.command == "decrypt") return CmdDecrypt(o);
     if (o.command == "verify")  return CmdVerify(o);
+    if (o.command == "passwd")  return CmdPasswd(o);
     if (o.command == "inspect") return CmdInspect(o);
     if (o.command == "hash")    return CmdHash(o);
     if (o.command == "shred")   return CmdShred(o);

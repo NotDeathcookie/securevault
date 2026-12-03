@@ -21,6 +21,29 @@ constexpr size_t kKeyLen   = 32;  // AES-256
 constexpr size_t kTagLen   = 16;  // AES-GCM auth tag
 constexpr uint32_t kPbkdf2Iterations = 600000;
 
+// Argon2id settings. They are stored in each key slot, so files keep working even if
+// the defaults are raised later. The limits protect against a crafted file that asks
+// for an absurd amount of memory or time just to unlock it.
+struct Argon2Params {
+    uint32_t memory_kib = 262144;  // 256 MiB
+    uint32_t iterations = 3;
+    uint32_t lanes = 1;
+};
+constexpr uint32_t kArgonMinMemoryKib = 8;
+constexpr uint32_t kArgonMaxMemoryKib = 1048576;  // 1 GiB
+constexpr uint32_t kArgonMaxIterations = 10;
+constexpr uint32_t kArgonMaxLanes = 4;
+
+bool ValidArgon2Params(const Argon2Params& p);
+
+// Argon2id (RFC 9106) of `secret` with `salt`, producing a 256-bit key.
+// Throws std::runtime_error on invalid parameters or if memory cannot be allocated.
+std::array<uint8_t, kKeyLen> DeriveKeyArgon2id(const std::vector<uint8_t>& secret, const uint8_t* salt,
+                                               size_t salt_len, const Argon2Params& params);
+
+// Overwrites memory in a way the compiler will not optimise away (for keys and secrets).
+void SecureZero(void* p, size_t n);
+
 enum class HashAlgo { SHA256, SHA512, SHA384, SHA1, MD5 };
 std::string HashAlgoName(HashAlgo a);
 

@@ -1,14 +1,30 @@
 cmake_minimum_required(VERSION 3.16)
-project(SecureVaultGUI CXX)
+project(SecureVaultGUI CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
 
+# Argon2 reference implementation (CC0 / Apache-2.0), single-threaded build.
+set(ARGON2_DIR ${CMAKE_SOURCE_DIR}/third_party/argon2)
+add_library(argon2ref STATIC
+    ${ARGON2_DIR}/src/argon2.c
+    ${ARGON2_DIR}/src/core.c
+    ${ARGON2_DIR}/src/ref.c
+    ${ARGON2_DIR}/src/encoding.c
+    ${ARGON2_DIR}/src/blake2/blake2b.c)
+target_include_directories(argon2ref PUBLIC ${ARGON2_DIR}/include PRIVATE ${ARGON2_DIR}/src)
+target_compile_definitions(argon2ref PRIVATE ARGON2_NO_THREADS)
+set_target_properties(argon2ref PROPERTIES C_STANDARD 99)
+target_compile_options(argon2ref PRIVATE -w)
+
 set(SOURCES
     src/main.cpp
     src/vault.cpp
+    src/kdf_argon2.cpp
+    src/platform_args.cpp
+    src/shellintegration.cpp
     src/filedialog.cpp
     src/generator.cpp
     ${IMGUI_DIR}/imgui.cpp
@@ -42,7 +58,7 @@ target_include_directories(securevault PRIVATE
 )
 
 find_package(Threads REQUIRED)
-target_link_libraries(securevault PRIVATE Threads::Threads)
+target_link_libraries(securevault PRIVATE Threads::Threads argon2ref)
 
 if (WIN32)
     # GLFW + OpenGL are supplied manually for the mingw cross build via
@@ -52,11 +68,11 @@ if (WIN32)
         target_include_directories(securevault PRIVATE ${SECUREVAULT_GLFW_DIR}/include)
         target_link_libraries(securevault PRIVATE
             ${SECUREVAULT_GLFW_DIR}/lib/libglfw3.a
-            opengl32 gdi32 bcrypt ole32 uuid
+            opengl32 gdi32 bcrypt ole32 uuid advapi32
         )
     else()
         find_package(glfw3 CONFIG REQUIRED)
-        target_link_libraries(securevault PRIVATE glfw opengl32 gdi32 bcrypt ole32 uuid)
+        target_link_libraries(securevault PRIVATE glfw opengl32 gdi32 bcrypt ole32 uuid advapi32)
     endif()
     # Statically link the mingw runtime (libgcc/libstdc++/winpthread) so the
     # .exe runs on a stock Windows machine with no extra DLLs to install.
@@ -84,9 +100,9 @@ if (WIN32)
 else()
     set(CLI_CRYPTO_SRC src/vault_crypto_openssl.cpp)
 endif()
-add_executable(securevault-cli src/cli.cpp src/vault.cpp src/generator.cpp ${CLI_CRYPTO_SRC})
+add_executable(securevault-cli src/cli.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${CLI_CRYPTO_SRC})
 target_include_directories(securevault-cli PRIVATE src)
-target_link_libraries(securevault-cli PRIVATE Threads::Threads)
+target_link_libraries(securevault-cli PRIVATE Threads::Threads argon2ref)
 if (WIN32)
     target_link_libraries(securevault-cli PRIVATE bcrypt shell32)
     target_link_options(securevault-cli PRIVATE -static-libgcc -static-libstdc++ -static)
@@ -104,9 +120,9 @@ if (SECUREVAULT_BUILD_TESTS)
     else()
         set(VAULT_CRYPTO_SRC src/vault_crypto_openssl.cpp)
     endif()
-    add_executable(vault_tests tests/test_vault.cpp src/vault.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
+    add_executable(vault_tests tests/test_vault.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
     target_include_directories(vault_tests PRIVATE src)
-    target_link_libraries(vault_tests PRIVATE Threads::Threads)
+    target_link_libraries(vault_tests PRIVATE Threads::Threads argon2ref)
     if (WIN32)
         target_link_libraries(vault_tests PRIVATE bcrypt)
         target_link_options(vault_tests PRIVATE -static-libgcc -static-libstdc++ -static)

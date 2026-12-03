@@ -15,7 +15,10 @@
 #include "pathutil.hpp"
 #include "filedialog.hpp"
 #include "generator.hpp"
+#include "launchargs.hpp"
+#include "platform_args.hpp"
 #include "settings.hpp"
+#include "shellintegration.hpp"
 #include "version.hpp"
 
 // Optional build-time customisation. A derived build can set these with compiler
@@ -24,6 +27,9 @@
 // extras.hpp (extras::kTabName, extras::Init(), extras::Draw()).
 #ifndef SV_APP_NAME
 #define SV_APP_NAME "Secure Vault"
+#endif
+#ifndef SV_APP_ID
+#define SV_APP_ID "SecureVault"  // names the Explorer registry entries; must be plain ASCII
 #endif
 #ifndef SV_SETTINGS_DIR
 #define SV_SETTINGS_DIR "SecureVault"
@@ -38,6 +44,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <fstream>
@@ -56,7 +63,7 @@ struct LogLine {
 };
 
 // Which part of the UI started the running job, so its result lands in the right place.
-enum class Target { Home, Hash, Shred, Verify };
+enum class Target { Home, Hash, Shred, Verify, Change };
 
 constexpr int kAutoLockMinutes[] = {0, 1, 5, 15, 30};  // 0 = off
 
@@ -90,6 +97,22 @@ struct AppState {
 
     // Inspect / verify (Tools tab)
     char inspectPath[1024] = "";
+
+    // Manage tab: change password, right-click menu
+    char chgFile[1024] = "";
+    char chgOldPw[256] = "";
+    char chgOldKey[1024] = "";
+    bool chgOldUseKey = false;
+    char chgNew1[256] = "";
+    char chgNew2[256] = "";
+    char chgNewKey[1024] = "";
+    bool chgNewUseKey = false;
+    std::string manageStatus;
+    bool manageOk = true;
+    std::string shellStatus;
+    bool shellOk = true;
+    bool shellKnown = false;
+    bool shellRegistered = false;
     std::string inspectSummary;
     std::string verifyLine;
     bool verifyOk = true;
@@ -163,15 +186,20 @@ void Wipe(void* p, size_t n) {
     while (n--) *v++ = 0;
 }
 
-std::vector<uint8_t> GetSecret(AppState& app) {
-    if (app.useKeyfile) {
-        std::ifstream f(pathutil::ToPath(pathutil::CleanPath(app.keyfilePath)), std::ios::binary);
+std::vector<uint8_t> ReadSecretFrom(bool useKeyfile, const char* password, const char* keyfilePath) {
+    if (useKeyfile) {
+        std::ifstream f(pathutil::ToPath(pathutil::CleanPath(keyfilePath)), std::ios::binary);
         if (!f) throw std::runtime_error("Could not open key file.");
-        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
-                                     std::istreambuf_iterator<char>());
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
-    std::string pw(app.password);
-    return std::vector<uint8_t>(pw.begin(), pw.end());
+    std::string pw(password);
+    std::vector<uint8_t> out(pw.begin(), pw.end());
+    Wipe(&pw[0], pw.size());
+    return out;
+}
+
+std::vector<uint8_t> GetSecret(AppState& app) {
+    return ReadSecretFrom(app.useKeyfile, app.password, app.keyfilePath);
 }
 
 bool JobBusy(AppState& app) { return app.job.running.load(); }
@@ -267,6 +295,42 @@ void StartShred(AppState& app) {
     });
 }
 
+void StartChange(AppState& app) {
+    if (JobBusy(app)) return;
+    app.job.running = true;
+    app.job.done = false;
+    app.job.progress = 0.0f;
+    app.jobConsumed = false;
+    app.jobTarget = Target::Change;
+    app.manageStatus.clear();
+    if (app.worker.joinable()) app.worker.join();
+
+    std::string p = pathutil::CleanPath(app.chgFile);
+    if (p.empty()) { app.job.SetResult(false, "Enter the encrypted file first."); return; }
+    try {
+        std::vector<uint8_t> oldSecret = ReadSecretFrom(app.chgOldUseKey, app.chgOldPw, app.chgOldKey);
+        if (oldSecret.empty()) throw std::runtime_error("Enter the current password or key file.");
+        std::vector<uint8_t> newSecret;
+        if (app.chgNewUseKey) {
+            newSecret = ReadSecretFrom(true, "", app.chgNewKey);
+            if (newSecret.empty()) throw std::runtime_error("The new key file is empty.");
+        } else {
+            if (std::strcmp(app.chgNew1, app.chgNew2) != 0)
+                throw std::runtime_error("The two new passwords do not match.");
+            if (!app.chgNew1[0]) throw std::runtime_error("Enter a new password.");
+            newSecret = ReadSecretFrom(false, app.chgNew1, "");
+        }
+        app.worker = std::thread([&app, oldSecret, newSecret, p]() mutable {
+            vault::OpResult r = vault::ChangeSecret(oldSecret, newSecret, pathutil::ToPath(p));
+            vault::SecureZero(oldSecret.data(), oldSecret.size());
+            vault::SecureZero(newSecret.data(), newSecret.size());
+            app.job.SetResult(r.ok, r.message);
+        });
+    } catch (const std::exception& e) {
+        app.job.SetResult(false, e.what());
+    }
+}
+
 void StartVerify(AppState& app) {
     if (JobBusy(app)) return;
     app.job.running = true;
@@ -303,6 +367,7 @@ void PollJob(AppState& app) {
             case Target::Hash:   label = "Hash"; break;
             case Target::Shred:  label = "Shred"; break;
             case Target::Verify: label = "Verify"; break;
+            case Target::Change: label = "Change password"; break;
         }
         AddLog(app, std::string(label) + ": " + app.job.result_text, app.job.ok);
 
@@ -321,6 +386,15 @@ void PollJob(AppState& app) {
                 app.verifyLine = app.job.result_text;
                 app.verifyOk = app.job.ok;
                 break;
+            case Target::Change:
+                app.manageStatus = app.job.result_text;
+                app.manageOk = app.job.ok;
+                if (app.job.ok) {  // done: do not leave the passwords sitting in the boxes
+                    Wipe(app.chgOldPw, sizeof(app.chgOldPw));
+                    Wipe(app.chgNew1, sizeof(app.chgNew1));
+                    Wipe(app.chgNew2, sizeof(app.chgNew2));
+                }
+                break;
         }
     }
     app.progressHistory.push_back(app.job.running ? app.job.progress.load()
@@ -335,11 +409,15 @@ void UpdateAutoLock(AppState& app, double now, bool activity) {
     int minutes = kAutoLockMinutes[app.autoLockIdx];
     if (minutes == 0 || now - app.lastActivity < minutes * 60.0) return;
 
-    bool hadSecrets = app.password[0] || app.message[0] || app.resultBuffer[0] || app.genOutput[0];
+    bool hadSecrets = app.password[0] || app.message[0] || app.resultBuffer[0] || app.genOutput[0] ||
+                      app.chgOldPw[0] || app.chgNew1[0] || app.chgNew2[0];
     Wipe(app.password, sizeof(app.password));
     Wipe(app.message, sizeof(app.message));
     Wipe(app.resultBuffer, sizeof(app.resultBuffer));
     Wipe(app.genOutput, sizeof(app.genOutput));
+    Wipe(app.chgOldPw, sizeof(app.chgOldPw));
+    Wipe(app.chgNew1, sizeof(app.chgNew1));
+    Wipe(app.chgNew2, sizeof(app.chgNew2));
     if (!app.clipboardCopied.empty()) app.clipboardClearAt = 0.0;  // clear the clipboard right away
     app.lastActivity = now;
     if (hadSecrets)
@@ -418,6 +496,39 @@ void PathRow(AppState& app, const char* id, char* buf, size_t cap, bool allowFil
 // Dropping a file or folder on the window fills in the relevant path box:
 //   Home tab:  the operation path (and the mode, and encrypt/decrypt, are chosen to match)
 //   Tools tab: an .enc file goes to Inspect / Verify, any other file to Hash
+// Points the Home tab at a path and picks File/Folder mode and Encrypt/Decrypt to match.
+// Used for drag and drop and for the Explorer right-click menu / double-click.
+void SetOperationPath(AppState& app, const std::string& p, launchargs::Action action) {
+    std::error_code ec;
+    const bool isDir = std::filesystem::is_directory(pathutil::ToPath(p), ec);
+    const bool isEnc = pathutil::EndsWith(p, ".enc");
+    const bool isFolderArchive = pathutil::EndsWith(p, "_folder.enc");
+
+    std::snprintf(app.path, sizeof(app.path), "%s", p.c_str());
+    app.activeTab = 0;
+    switch (action) {
+        case launchargs::Action::Encrypt:
+            app.mode = isDir ? Mode::Folder : Mode::File;
+            app.encryptDirection = true;
+            break;
+        case launchargs::Action::Decrypt:
+            app.mode = isFolderArchive ? Mode::Folder : Mode::File;
+            app.encryptDirection = false;
+            break;
+        default:
+            if (isDir) { app.mode = Mode::Folder; app.encryptDirection = true; }
+            else if (isFolderArchive) { app.mode = Mode::Folder; app.encryptDirection = false; }
+            else { app.mode = Mode::File; app.encryptDirection = !isEnc; }
+            break;
+    }
+}
+
+std::wstring AsciiToWide(const char* s) {
+    std::wstring w;
+    while (*s) w += (wchar_t)(unsigned char)*s++;
+    return w;
+}
+
 void HandleDrop(AppState& app, const std::string& dropped, int count) {
     std::error_code ec;
     const std::string p = pathutil::CleanPath(dropped);
@@ -426,10 +537,7 @@ void HandleDrop(AppState& app, const std::string& dropped, int count) {
     const std::string extra = count > 1 ? " (only the first of " + std::to_string(count) + " items was used)" : "";
 
     if (app.activeTab == 0) {
-        std::snprintf(app.path, sizeof(app.path), "%s", p.c_str());
-        if (isDir) { app.mode = Mode::Folder; app.encryptDirection = true; }
-        else if (pathutil::EndsWith(p, "_folder.enc")) { app.mode = Mode::Folder; app.encryptDirection = false; }
-        else { app.mode = Mode::File; app.encryptDirection = !isEnc; }
+        SetOperationPath(app, p, launchargs::Action::Open);
         AddLog(app, "Dropped: " + p + extra, true);
     } else if (app.activeTab == 2) {
         if (isDir) { AddLog(app, "Drop a file on the Tools tab, not a folder.", false); return; }
@@ -488,7 +596,7 @@ static void GlfwErrorCallback(int error, const char* desc) {
     std::fprintf(stderr, "GLFW error %d: %s\n", error, desc);
 }
 
-int main() {
+int main(int argc, char** argv) {
     glfwSetErrorCallback(GlfwErrorCallback);
     if (!glfwInit()) return 1;
 
@@ -519,7 +627,17 @@ int main() {
     ApplySettings(app, lastSaved);
     g_dropTarget = &app;
     glfwSetDropCallback(window, DropCallback);
-    AddLog(app, SV_APP_NAME " " SV_VERSION " initialized. AES-256-GCM / PBKDF2-HMAC-SHA256 (600k).", true);
+
+    // Started from Explorer ("Encrypt with ...", or double-clicking a .enc file)?
+    {
+        launchargs::Request launch = launchargs::Parse(platform::CommandLineArgs(argc, argv));
+        if (launch.action != launchargs::Action::None && !launch.path.empty()) {
+            const std::string p = pathutil::CleanPath(launch.path);
+            SetOperationPath(app, p, launch.action);
+            AddLog(app, "Opened from Explorer: " + p, true);
+        }
+    }
+    AddLog(app, SV_APP_NAME " " SV_VERSION " initialized. AES-256-GCM with Argon2id key derivation.", true);
 #ifdef SV_EXTRAS
     extras::Init();
 #endif
@@ -633,7 +751,7 @@ int main() {
             ImGui::SetWindowFontScale(1.0f);
 
             ImGui::SameLine(0, 40);
-            std::vector<const char*> tabs = {"Home", "Log", "Tools", "Generate"};
+            std::vector<const char*> tabs = {"Home", "Log", "Tools", "Generate", "Manage"};
 #ifdef SV_EXTRAS
             tabs.push_back(extras::kTabName);
 #endif
@@ -756,9 +874,12 @@ int main() {
                 StatusDot(!busy, busy ? "Operation running..." : "Idle - ready for input");
                 ImGui::Spacing();
                 ImGui::TextColored(theme::kTextDim, "Cipher");
-                ImGui::Text("AES-256-GCM, file format v2");
+                ImGui::Text("AES-256-GCM, file format v3");
                 ImGui::TextColored(theme::kTextDim, "Key derivation");
-                ImGui::Text("PBKDF2-HMAC-SHA256, 600,000 rounds");
+                {
+                    const auto kdf = vault::DefaultKdfParams();
+                    ImGui::Text("Argon2id, %u MiB, %u passes", kdf.memory_kib / 1024, kdf.iterations);
+                }
             }
             EndCard();
 
@@ -1011,8 +1132,96 @@ int main() {
             }
             EndCard();
         }
-#ifdef SV_EXTRAS
         else if (app.activeTab == 4) {
+            // ---------------- MANAGE: change password, right-click menu ----------------
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const float leftW = (avail.x - gap) * 0.62f;
+            if (BeginCard("changecard", ImVec2(leftW, avail.y), "CHANGE PASSWORD")) {
+                ImGui::TextColored(theme::kTextDim, "Encrypted file");
+                PathRow(app, "##chgfile", app.chgFile, sizeof(app.chgFile), true, false);
+
+                ImGui::Spacing();
+                ImGui::TextColored(theme::kTextDim, "Current password or key file");
+                ImGui::Checkbox("Use key file##chgold", &app.chgOldUseKey);
+                if (app.chgOldUseKey) {
+                    PathRow(app, "##chgoldkey", app.chgOldKey, sizeof(app.chgOldKey), true, false);
+                } else {
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##chgoldpw", "Current password", app.chgOldPw, sizeof(app.chgOldPw),
+                                             ImGuiInputTextFlags_Password);
+                }
+
+                ImGui::Spacing();
+                ImGui::TextColored(theme::kTextDim, "New password or key file");
+                ImGui::Checkbox("Use key file##chgnew", &app.chgNewUseKey);
+                if (app.chgNewUseKey) {
+                    PathRow(app, "##chgnewkey", app.chgNewKey, sizeof(app.chgNewKey), true, false);
+                } else {
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##chgnew1", "New password", app.chgNew1, sizeof(app.chgNew1),
+                                             ImGuiInputTextFlags_Password);
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##chgnew2", "Repeat new password", app.chgNew2, sizeof(app.chgNew2),
+                                             ImGuiInputTextFlags_Password);
+                }
+
+                ImGui::Spacing();
+                const bool busy = JobBusy(app);
+                ImGui::BeginDisabled(busy);
+                if (ImGui::Button(busy ? "WORKING..." : "CHANGE PASSWORD", ImVec2(220, 36))) StartChange(app);
+                ImGui::EndDisabled();
+                if (!app.manageStatus.empty())
+                    ImGui::TextColored(app.manageOk ? theme::kGreen : theme::kRed, "%s", app.manageStatus.c_str());
+
+                ImGui::Spacing();
+                ImGui::TextWrapped(
+                    "Only the file's header is rewritten, so this is instant for any file size and the "
+                    "encrypted data is never touched. It works on files made with version 2.0 or newer; "
+                    "older files must be decrypted and encrypted again first. Use the Generate tab for a "
+                    "strong new password.");
+            }
+            EndCard();
+
+            ImGui::SameLine();
+            if (BeginCard("shellcard", ImVec2(avail.x - leftW - gap, avail.y), "RIGHT-CLICK MENU")) {
+                const std::wstring appId = AsciiToWide(SV_APP_ID);
+                const std::wstring appName = AsciiToWide(SV_APP_NAME);
+                if (!app.shellKnown) {
+                    app.shellRegistered = shellint::IsRegistered(appId);
+                    app.shellKnown = true;
+                }
+                ImGui::TextWrapped(
+                    "Adds \"Encrypt with " SV_APP_NAME "\" to the right-click menu of files and folders, and "
+                    "makes double-clicking a .enc file open " SV_APP_NAME " ready to decrypt it. You still "
+                    "type the password in the window. No administrator rights needed.");
+                ImGui::Spacing();
+                ImGui::TextColored(app.shellRegistered ? theme::kGreen : theme::kTextDim, "%s",
+                                   app.shellRegistered ? "Status: installed" : "Status: not installed");
+                ImGui::Spacing();
+                if (ImGui::Button("ADD TO MENU", ImVec2(170, 32))) {
+                    shellint::Result r = shellint::Register(appId, appName);
+                    app.shellStatus = r.message;
+                    app.shellOk = r.ok;
+                    app.shellKnown = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("REMOVE", ImVec2(120, 32))) {
+                    shellint::Result r = shellint::Unregister(appId);
+                    app.shellStatus = r.message;
+                    app.shellOk = r.ok;
+                    app.shellKnown = false;
+                }
+                if (!app.shellStatus.empty())
+                    ImGui::TextColored(app.shellOk ? theme::kGreen : theme::kRed, "%s", app.shellStatus.c_str());
+                ImGui::Spacing();
+                ImGui::TextColored(theme::kTextDim,
+                                   "On Windows 11 it appears under \"Show more options\". If you move the program, "
+                                   "remove and add it again. Select one item at a time.");
+            }
+            EndCard();
+        }
+#ifdef SV_EXTRAS
+        else if (app.activeTab == 5) {
             extras::Draw(avail.x, avail.y);
         }
 #endif

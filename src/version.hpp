@@ -3,5 +3,5 @@
 #pragma once
 
 #ifndef SV_VERSION
-#define SV_VERSION "1.5"
+#define SV_VERSION "2.0"
 #endif
