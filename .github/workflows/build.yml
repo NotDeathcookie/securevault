@@ -1,8 +1,13 @@
 name: Build
 
+# - Pushes to main and pull requests: build, test, upload artifacts.
+# - Pushing a tag like v2.0.1: the same, plus the sanitizer job, then a DRAFT
+#   release with the zips, checksums and attestations. Write the notes in the
+#   draft and press Publish. Nothing goes public until you do.
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -110,3 +115,101 @@ jobs:
             build/securevault
             build/securevault-cli
             build/SHA256SUMS.txt
+
+  # Memory-safety check: the same tests, built with AddressSanitizer and
+  # UndefinedBehaviorSanitizer. Any out-of-bounds access, use-after-free, leak or
+  # undefined behavior stops the run with a report. Release builds are not affected.
+  sanitize:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libglfw3-dev libssl-dev libgl1-mesa-dev
+      - name: Work around ASan and address randomization on the runner
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+      - name: Configure (sanitizers on)
+        run: |
+          SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g -O1"
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DSECUREVAULT_BUILD_TESTS=ON \
+            -DCMAKE_C_FLAGS="$SAN" -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build-asan --target vault_tests securevault-cli -j
+      - name: Run tests
+        run: ./build-asan/vault_tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      - name: CLI smoke test (sanitized)
+        run: |
+          cd build-asan
+          echo "hello from CI" > smoke.txt
+          SVPW=ci-test-password ./securevault-cli encrypt smoke.txt --password-env SVPW
+          rm smoke.txt
+          SVPW=ci-test-password ./securevault-cli decrypt smoke.txt.enc --password-env SVPW
+          cat smoke.txt
+          SVPW=ci-test-password ./securevault-cli verify smoke.txt.enc --password-env SVPW
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+  # Tags only: refuse to release if the tag and the version in the code disagree.
+  version-check:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag must match SV_VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VER=$(sed -n 's/^#define SV_VERSION "\(.*\)"/\1/p' src/version.hpp)
+          echo "tag=$TAG  SV_VERSION=$VER"
+          if [ -z "$VER" ]; then
+            echo "::error::Could not read SV_VERSION from src/version.hpp"; exit 1
+          fi
+          # v2.0.0 is accepted for version "2.0"; v2.0.1 needs version "2.0.1".
+          if [ "$TAG" != "$VER" ] && [ "$TAG" != "$VER.0" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match SV_VERSION $VER in src/version.hpp. Update the version, commit, and retag."
+            exit 1
+          fi
+
+  # Tags only: build the zips from this tag's own binaries and create a DRAFT release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version-check, windows, linux, sanitize]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: securevault-windows
+          path: securevault-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: securevault-linux
+          path: securevault-linux
+      - name: Package
+        run: |
+          # Artifacts do not keep the executable bit, so restore it before zipping.
+          chmod +x securevault-linux/securevault securevault-linux/securevault-cli
+          (cd securevault-windows && zip -q ../securevault-windows.zip *)
+          (cd securevault-linux && zip -q ../securevault-linux.zip *)
+          sha256sum securevault-windows.zip securevault-linux.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest the zips
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            securevault-windows.zip
+            securevault-linux.zip
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "SecureVault $GITHUB_REF_NAME" \
+            --notes "Write the release notes here, then press Publish." \
+            securevault-windows.zip securevault-linux.zip SHA256SUMS.txt
