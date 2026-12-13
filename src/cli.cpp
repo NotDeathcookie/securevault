@@ -1,9 +1,11 @@
 // securevault-cli - command-line front end for the same engine the GUI uses.
 //
-//   securevault-cli encrypt <file|folder> [-o OUT] [auth] [--force]
+//   securevault-cli encrypt <file|folder> [-o OUT] [auth] [--force] [--shred-original [--passes N] [--yes]]
 //   securevault-cli decrypt <file>        [-o OUT] [auth] [--force] [--folder]
 //   securevault-cli verify  <file>        [auth]
 //   securevault-cli passwd  <file>        [auth] [new-auth]
+//   securevault-cli addkey  <file>        [auth] [new-auth]   (let a second password or key file open it)
+//   securevault-cli rmkey   <file>        [auth]              (remove the key that [auth] unlocks)
 //   securevault-cli inspect <file>
 //   securevault-cli hash    <file> [--algo sha256|sha512|sha384|sha1|md5]
 //   securevault-cli shred   <file|folder> [--passes N] [--yes]
@@ -11,7 +13,7 @@
 //   securevault-cli genpass [--length N] [--no-symbols] | [--words N]
 //
 // auth: --keyfile FILE | --password-env NAME | --password-stdin | (hidden prompt)
-// new-auth (passwd): --new-keyfile FILE | --new-password-env NAME | --new-password-stdin | (hidden prompt)
+// new-auth (passwd, addkey): --new-keyfile FILE | --new-password-env NAME | --new-password-stdin | (hidden prompt)
 // A password is never accepted as a command-line argument: it would end up in
 // shell history and in the process list.
 // Exit codes: 0 success, 1 operation failed, 2 usage error.
@@ -61,7 +63,7 @@ struct Options {
     std::string newKeyfile, newPasswordEnv;
     bool newPasswordStdin = false;
     bool passwordStdin = false, force = false, yes = false, folder = false, noSymbols = false;
-    bool help = false;
+    bool help = false, shredOriginal = false;
     int passes = 2, length = 20, words = 0;
 };
 
@@ -70,10 +72,12 @@ int Usage(const char* why = nullptr) {
     std::fprintf(stderr,
         "SecureVault command line, version %s\n\n"
         "Usage:\n"
-        "  securevault-cli encrypt <file|folder> [-o OUT] [auth] [--force]\n"
+        "  securevault-cli encrypt <file|folder> [-o OUT] [auth] [--force] [--shred-original]\n"
         "  securevault-cli decrypt <file>        [-o OUT] [auth] [--force] [--folder]\n"
         "  securevault-cli verify  <file>        [auth]\n"
         "  securevault-cli passwd  <file>        [auth] [new-auth]   (change the password or key file)\n"
+        "  securevault-cli addkey  <file>        [auth] [new-auth]   (a second password or key file; up to 4)\n"
+        "  securevault-cli rmkey   <file>        [auth]              (remove the key [auth] unlocks)\n"
         "  securevault-cli inspect <file>\n"
         "  securevault-cli hash    <file> [--algo sha256|sha512|sha384|sha1|md5]\n"
         "  securevault-cli shred   <file|folder> [--passes N] [--yes]\n"
@@ -83,7 +87,9 @@ int Usage(const char* why = nullptr) {
         "  --keyfile FILE        use a file as the key\n"
         "  --password-env NAME   read the password from an environment variable\n"
         "  --password-stdin      read the password from one line of standard input\n\n"
-        "new-auth (passwd only): --new-keyfile FILE | --new-password-env NAME | --new-password-stdin\n\n"
+        "new-auth (passwd and addkey): --new-keyfile FILE | --new-password-env NAME | --new-password-stdin\n\n"
+        "--shred-original (encrypt): after the new file is written and checked, destroy the original\n"
+        "  (--passes N, default 2; asks you to type YES unless --yes). Not reliable on SSDs.\n\n"
         "Exit codes: 0 success, 1 failed, 2 usage error.\n", kVersion);
     return 2;
 }
@@ -260,16 +266,28 @@ int CmdEncrypt(const Options& o) {
                                                  : pathutil::FileOutputPath(in, true));
     std::string err;
     if (!CheckOutput(out, o.force, err)) return Fail(err);
+    if (o.shredOriginal && (o.passes < 1 || o.passes > 5)) return Usage("--passes must be between 1 and 5.");
     Bytes secret;
     if (!GetSecret(o, true, secret, err)) return Fail(err);
 
+    if (o.shredOriginal && !o.yes) {
+        if (!StdinIsTty()) return Fail("Refusing to destroy the original without --yes.");
+        std::fprintf(stderr, "After encrypting, '%s' will be permanently destroyed. Type YES to continue: ", in.c_str());
+        std::fflush(stderr);
+        std::string answer;
+        std::getline(std::cin, answer);
+        if (answer != "YES") return Fail("Cancelled. Nothing was changed.");
+    }
+
     std::string msg;
     bool ok = RunJob([&](vault::VaultJob& j) {
-        if (isDir) vault::EncryptFolder(secret, p, pathutil::ToPath(out), j);
-        else       vault::EncryptFile(secret, p, pathutil::ToPath(out), j);
+        if (o.shredOriginal) vault::EncryptAndShredOriginal(secret, p, pathutil::ToPath(out), o.passes, j);
+        else if (isDir)      vault::EncryptFolder(secret, p, pathutil::ToPath(out), j);
+        else                 vault::EncryptFile(secret, p, pathutil::ToPath(out), j);
     }, "Encrypting", msg);
     if (!ok) return Fail(msg);
     std::printf("Encrypted: %s\n", out.c_str());
+    if (o.shredOriginal) std::printf("%s\n", msg.c_str());
     return 0;
 }
 
@@ -344,6 +362,39 @@ int CmdPasswd(const Options& o) {
         vault::OpResult r = vault::ChangeSecret(oldSecret, newSecret, pathutil::ToPath(in));
         j.SetResult(r.ok, r.message);
     }, "Changing password", msg);
+    if (!ok) return Fail(msg);
+    std::printf("%s\n", msg.c_str());
+    return 0;
+}
+
+int CmdAddKey(const Options& o) {
+    if (o.positional.size() != 1) return Usage("addkey needs exactly one file.");
+    std::string in = pathutil::CleanPath(o.positional[0]);
+    std::string err;
+    Bytes existing, added;
+    if (!GetSecret(o, false, existing, err, "Current password")) return Fail(err);
+    if (!GetNewSecret(o, added, err)) return Fail(err);
+    std::string msg;
+    bool ok = RunJob([&](vault::VaultJob& j) {
+        vault::OpResult r = vault::AddKeySlot(existing, added, pathutil::ToPath(in));
+        j.SetResult(r.ok, r.message);
+    }, "Adding key", msg);
+    if (!ok) return Fail(msg);
+    std::printf("%s\n", msg.c_str());
+    return 0;
+}
+
+int CmdRemoveKey(const Options& o) {
+    if (o.positional.size() != 1) return Usage("rmkey needs exactly one file.");
+    std::string in = pathutil::CleanPath(o.positional[0]);
+    std::string err;
+    Bytes secret;
+    if (!GetSecret(o, false, secret, err, "Password of the key to remove")) return Fail(err);
+    std::string msg;
+    bool ok = RunJob([&](vault::VaultJob& j) {
+        vault::OpResult r = vault::RemoveKeySlot(secret, pathutil::ToPath(in));
+        j.SetResult(r.ok, r.message);
+    }, "Removing key", msg);
     if (!ok) return Fail(msg);
     std::printf("%s\n", msg.c_str());
     return 0;
@@ -478,6 +529,7 @@ int RealMain(const std::vector<std::string>& args) {
         else if (a == "--words") { if (!intValue(o.words)) return Usage("--words needs a number."); }
         else if (a == "--password-stdin") o.passwordStdin = true;
         else if (a == "--force") o.force = true;
+        else if (a == "--shred-original") o.shredOriginal = true;
         else if (a == "--yes" || a == "-y") o.yes = true;
         else if (a == "--folder") o.folder = true;
         else if (a == "--no-symbols") o.noSymbols = true;
@@ -492,6 +544,8 @@ int RealMain(const std::vector<std::string>& args) {
     if (o.command == "decrypt") return CmdDecrypt(o);
     if (o.command == "verify")  return CmdVerify(o);
     if (o.command == "passwd")  return CmdPasswd(o);
+    if (o.command == "addkey")  return CmdAddKey(o);
+    if (o.command == "rmkey")   return CmdRemoveKey(o);
     if (o.command == "inspect") return CmdInspect(o);
     if (o.command == "hash")    return CmdHash(o);
     if (o.command == "shred")   return CmdShred(o);

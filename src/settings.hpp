@@ -23,12 +23,15 @@ struct Ui {
     int genLength = 20;
     bool genLower = true, genUpper = true, genDigits = true, genSymbols = true;
     int genWords = 6;
+    bool checkUpdates = true;   // look for a newer release when the program starts
+    std::string skipVersion;    // a release the person chose to ignore, such as "2.1.0" (digits and dots only)
 
     bool operator==(const Ui& o) const {
         return autoLockIdx == o.autoLockIdx && privateMode == o.privateMode &&
                hashAlgoIdx == o.hashAlgoIdx && shredPasses == o.shredPasses && genMode == o.genMode &&
                genLength == o.genLength && genLower == o.genLower && genUpper == o.genUpper &&
-               genDigits == o.genDigits && genSymbols == o.genSymbols && genWords == o.genWords;
+               genDigits == o.genDigits && genSymbols == o.genSymbols && genWords == o.genWords &&
+               checkUpdates == o.checkUpdates && skipVersion == o.skipVersion;
     }
 };
 
@@ -44,6 +47,11 @@ inline void Clamp(Ui& u) {
     u.genLength = ClampInt(u.genLength, 8, 64);
     u.genWords = ClampInt(u.genWords, 4, 12);
     if (!u.genLower && !u.genUpper && !u.genDigits && !u.genSymbols) u.genLower = true;
+    // A remembered version is only ever digits and dots, and short.
+    bool plain = u.skipVersion.size() <= 24;
+    for (unsigned char c : u.skipVersion)
+        if (!((c >= '0' && c <= '9') || c == '.')) plain = false;
+    if (!plain) u.skipVersion.clear();
 }
 
 inline std::filesystem::path FilePath(const std::string& appDir) {
@@ -70,7 +78,9 @@ inline void Write(std::ostream& o, const Ui& u) {
       << "password_upper=" << (u.genUpper ? 1 : 0) << "\n"
       << "password_digits=" << (u.genDigits ? 1 : 0) << "\n"
       << "password_symbols=" << (u.genSymbols ? 1 : 0) << "\n"
-      << "passphrase_words=" << u.genWords << "\n";
+      << "passphrase_words=" << u.genWords << "\n"
+      << "check_updates=" << (u.checkUpdates ? 1 : 0) << "\n"
+      << "skip_version=" << u.skipVersion << "\n";
 }
 
 // Unknown keys, malformed lines, and out-of-range numbers are ignored or clamped.
@@ -81,6 +91,8 @@ inline Ui Parse(std::istream& in) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+        while (!val.empty() && (val.back() == '\r' || val.back() == ' ')) val.pop_back();
+        if (key == "skip_version") { u.skipVersion = val; continue; }  // text, not a number
         int n = 0;
         try { size_t used = 0; n = std::stoi(val, &used); if (used == 0) continue; }
         catch (...) { continue; }
@@ -95,6 +107,7 @@ inline Ui Parse(std::istream& in) {
         else if (key == "password_digits") u.genDigits = n != 0;
         else if (key == "password_symbols") u.genSymbols = n != 0;
         else if (key == "passphrase_words") u.genWords = n;
+        else if (key == "check_updates") u.checkUpdates = n != 0;
     }
     Clamp(u);
     return u;

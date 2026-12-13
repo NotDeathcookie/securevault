@@ -13,6 +13,10 @@ An open-source desktop app for encrypting text, files, and folders, with secure 
 - **Argon2id** key derivation (256 MiB, 3 passes), which makes password guessing much more expensive than older methods, with a random salt for every file
 - **Change a password instantly**: each file has its own random key, locked by your password. Changing the password rewrites only a 370-byte header, so it takes no time even for a huge file
 - **Password or key file**: unlock with a passphrase, or use any file as the key
+- **Several keys per file**: add up to four passwords or key files to one file (a spare key file, or a second person's own password), and remove any of them again. Any one opens the file
+- **Password strength meter**: a quick estimate while you type a password to encrypt with. It is advice only and never blocks you
+- **Encrypt, then delete the original** (optional): the new file is re-read and checked first, and the original is destroyed only if the check passes
+- **Update notice** (optional): the app can tell you when a newer release exists. It never downloads or installs anything. See "Update check" below
 - **Secure shred**: overwrite files or folders with random data (1 to 5 passes) before deleting
 - **File hashing**: SHA-256, SHA-512, SHA-384, SHA-1, MD5
 - **Private mode**: masks the password field and hides the activity log
@@ -61,9 +65,9 @@ Output naming:
 | Decrypt folder | `foldername_restored/` |
 | Encrypt text | base64 text shown in the Result box |
 
-The original is never deleted automatically. Use the **Tools** tab to shred it once you've confirmed the encrypted copy works.
+The original is kept unless you tick **Delete the original after encrypting** (files and folders only). In that case the new file is checked first, and the original is destroyed only if the check passes. You can also shred it yourself later from the **Tools** tab.
 
-To change a password, open the **Manage** tab, pick the encrypted file, enter the current and the new password (or key file), and click **CHANGE PASSWORD**. Also on that tab, **ADD TO MENU** installs the right-click entries. On Windows 11 they appear under *Show more options*. Choosing one only fills in the file in the app. You still type the password in the window.
+To change a password, open the **Manage** tab, pick the encrypted file, enter the current and the new password (or key file), and click **CHANGE PASSWORD**. The same tab can **ADD A KEY** (a second password or key file that also opens the file) and **REMOVE A KEY** (the last remaining key cannot be removed). Also on that tab, **ADD TO MENU** installs the right-click entries. On Windows 11 they appear under *Show more options*. Choosing one only fills in the file in the app. You still type the password in the window.
 
 The **Tools** tab also has **Inspect / Verify** for encrypted files, and the **Generate** tab makes passwords, passphrases, and key files.
 
@@ -75,6 +79,9 @@ securevault-cli decrypt  report.pdf.enc
 securevault-cli encrypt  photos --keyfile my.key     # a folder, with a key file
 securevault-cli verify   report.pdf.enc
 securevault-cli passwd   report.pdf.enc              # change the password or key file (asks for the old and new)
+securevault-cli addkey   report.pdf.enc              # let a second password or key file open it (up to 4)
+securevault-cli rmkey    report.pdf.enc              # remove the key you enter (never the last one)
+securevault-cli encrypt  report.pdf --shred-original # check the new file, then destroy the original (asks you to type YES)
 securevault-cli inspect  report.pdf.enc              # format and completeness, no password needed
 securevault-cli hash     report.pdf --algo sha512
 securevault-cli shred    old-notes.txt --passes 3
@@ -82,7 +89,11 @@ securevault-cli genkey   my.key
 securevault-cli genpass  --length 24                 # or: --words 6
 ```
 
-Passwords are never accepted as command-line arguments, because they would end up in your shell history and the process list. Use the prompt, `--keyfile FILE`, `--password-env NAME`, or `--password-stdin`. For `passwd`, the new secret uses `--new-keyfile`, `--new-password-env`, or `--new-password-stdin`. Existing outputs are never overwritten unless you pass `--force`. Exit codes: 0 success, 1 failed, 2 usage error.
+Passwords are never accepted as command-line arguments, because they would end up in your shell history and the process list. Use the prompt, `--keyfile FILE`, `--password-env NAME`, or `--password-stdin`. For `passwd` and `addkey`, the new secret uses `--new-keyfile`, `--new-password-env`, or `--new-password-stdin`. Existing outputs are never overwritten unless you pass `--force`. Exit codes: 0 success, 1 failed, 2 usage error.
+
+## Update check
+
+The windowed app (not the command line tool) can look for a newer release. At startup it makes one HTTPS request to `api.github.com` asking for the latest release of this repository, and you can turn that off in the **Manage** tab or press **CHECK NOW**. GitHub sees your IP address and the program name and version, as with any web request. Nothing about you or your files is sent. If a newer version exists, a bar appears with **Details**, **Later**, and **Skip this version**. The only action is opening the release page on github.com in your browser: nothing is downloaded or installed for you, because the program has no code-signing key and could not tell a real update from a fake one. Check what you download against the checksums on the release page, or with `gh attestation verify FILE --repo NotDeathcookie/securevault`. If you build from source without `SV_UPDATE_REPO`, none of this code is included.
 
 ## Building from source
 
@@ -134,7 +145,7 @@ src/
   wordlist.hpp              the 2048-word passphrase list
   cli.cpp                   the securevault-cli command line tool
   settings.hpp, version.hpp remembered preferences and the version number
-tests/                      crypto and file format tests
+tests/                      crypto, file format, feature, and damaged-file tests, plus a command line script
 THREAT_MODEL.md             what it protects against, and the file format
 third_party/imgui/          Dear ImGui
 third_party/argon2/         Argon2 reference implementation
@@ -151,6 +162,8 @@ original_python_source.py   the original Python prototype, kept for reference
 
 This is a hobby project and has **not been independently audited**. Don't rely on it as the only copy of anything important.
 
+- The strength meter is a rough estimate that knows common words and patterns. A "Strong" rating is not a promise, and a low one is a suggestion, not a block.
+- Removing a key from a file does not re-encrypt the data. Anyone who kept a copy of the file from before, and knew the removed password or key file, can still open that copy.
 - Secure shredding overwrites the file's contents, but on SSDs, journaling or copy-on-write filesystems, and synced folders (OneDrive, Dropbox), old copies of the data may still exist elsewhere. It is not a guarantee of unrecoverable deletion.
 - Files made by version 2.0 or newer cannot be opened by older versions of SecureVault.
 - Changing a password does not re-encrypt the data. Anyone who kept a copy of the file from before the change can still open that copy with the old password. If an old password may have been exposed, decrypt and encrypt the file again. See [THREAT_MODEL.md](THREAT_MODEL.md).

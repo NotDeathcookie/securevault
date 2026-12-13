@@ -27,6 +27,7 @@ set(SOURCES
     src/shellintegration.cpp
     src/filedialog.cpp
     src/generator.cpp
+    src/updatecheck.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
@@ -51,6 +52,10 @@ endif()
 
 add_executable(securevault ${SOURCES})
 
+# The update notifier (one HTTPS request to GitHub for the newest release, see src/updatecheck.hpp)
+# is compiled in only when this is defined. A fork or private copy simply leaves it out.
+target_compile_definitions(securevault PRIVATE SV_UPDATE_REPO="NotDeathcookie/securevault")
+
 target_include_directories(securevault PRIVATE
     resources
     ${IMGUI_DIR}
@@ -68,11 +73,11 @@ if (WIN32)
         target_include_directories(securevault PRIVATE ${SECUREVAULT_GLFW_DIR}/include)
         target_link_libraries(securevault PRIVATE
             ${SECUREVAULT_GLFW_DIR}/lib/libglfw3.a
-            opengl32 gdi32 bcrypt ole32 uuid advapi32
+            opengl32 gdi32 bcrypt ole32 uuid advapi32 winhttp
         )
     else()
         find_package(glfw3 CONFIG REQUIRED)
-        target_link_libraries(securevault PRIVATE glfw opengl32 gdi32 bcrypt ole32 uuid advapi32)
+        target_link_libraries(securevault PRIVATE glfw opengl32 gdi32 bcrypt ole32 uuid advapi32 winhttp)
     endif()
     # Statically link the mingw runtime (libgcc/libstdc++/winpthread) so the
     # .exe runs on a stock Windows machine with no extra DLLs to install.
@@ -130,4 +135,19 @@ if (SECUREVAULT_BUILD_TESTS)
         find_package(OpenSSL REQUIRED)
         target_link_libraries(vault_tests PRIVATE OpenSSL::Crypto)
     endif()
+
+    # Same engine, other test programs. The feature tests also cover the update-check logic
+    # (no network is used), so they build updatecheck.cpp too.
+    add_executable(feature_tests tests/test_features.cpp src/updatecheck.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
+    add_executable(mangle_tests tests/test_mangle.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
+    foreach(t feature_tests mangle_tests)
+        target_include_directories(${t} PRIVATE src)
+        target_link_libraries(${t} PRIVATE Threads::Threads argon2ref)
+        if (WIN32)
+            target_link_libraries(${t} PRIVATE bcrypt winhttp shell32)
+            target_link_options(${t} PRIVATE -static-libgcc -static-libstdc++ -static)
+        else()
+            target_link_libraries(${t} PRIVATE OpenSSL::Crypto dl)
+        endif()
+    endforeach()
 endif()

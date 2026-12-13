@@ -37,6 +37,25 @@ This document says what that protects against and what it doesn't.
   effort on SSDs and copy-on-write filesystems, the same as shredding. If an old
   password may have been exposed, decrypt the file and encrypt it again, which
   creates a new file key, and delete the old copies.
+- **Removed keys.** Removing a password or key file from a file erases its slot,
+  but the file key and the encrypted data are unchanged. Anyone who has a copy
+  of the file from before the removal, and knew that password or key file, can
+  still open that copy. To cut someone off for good, decrypt and encrypt again.
+- **Encrypt then delete the original.** The new file is re-read and every chunk
+  is authenticated before the original is shredded, so a failed or damaged
+  write never costs you the original. The shred itself has the limits described
+  under Secure deletion.
+- **Update check (windowed app only).** One HTTPS request to api.github.com at
+  startup, switchable off. It reveals your IP address and the program name and
+  version to GitHub, and sends nothing else. The reply is used only to read a
+  version tag, which is strictly validated. The release page address is built
+  inside the program, never taken from the reply, and only github.com addresses
+  are ever opened. Nothing is downloaded or run. An attacker who controlled the
+  reply could at most hide an update or show a false "newer version" notice that
+  leads to the real release page of this repository. The command line tool never
+  uses the network.
+- **Password strength meter.** A rough, local estimate. It cannot know what an
+  attacker knows about you, so treat it as advice.
 - **Secure deletion.** Shredding overwrites a file's contents once or a few
   times. On SSDs, journaling or copy-on-write filesystems, and synced folders,
   old copies of the data can survive. It is best effort, not a guarantee.

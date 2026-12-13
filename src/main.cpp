@@ -19,7 +19,11 @@
 #include "platform_args.hpp"
 #include "settings.hpp"
 #include "shellintegration.hpp"
+#include "strength.hpp"
 #include "version.hpp"
+#ifdef SV_UPDATE_REPO
+#include "updatecheck.hpp"
+#endif
 
 // Optional build-time customisation. A derived build can set these with compiler
 // definitions: SV_APP_NAME / SV_LOGO_TEXT rename the app, SV_THEME_MAROON picks
@@ -74,6 +78,7 @@ struct AppState {
 
     // Operation selection (Home tab)
     Mode mode = Mode::Text;
+    bool deleteOriginal = false;   // encrypt a file/folder, check the result, then destroy the original
     bool encryptDirection = true;  // true = encrypt, false = decrypt
 
     char message[8192] = "";       // text mode input (plaintext or b64 payload)
@@ -107,6 +112,7 @@ struct AppState {
     char chgNew2[256] = "";
     char chgNewKey[1024] = "";
     bool chgNewUseKey = false;
+    int manageMode = 0;  // 0 = change password, 1 = add a key, 2 = remove a key
     std::string manageStatus;
     bool manageOk = true;
     std::string shellStatus;
@@ -132,6 +138,20 @@ struct AppState {
     double clipboardClearAt = 0.0;
     int autoLockIdx = 2;  // 5 minutes
     double lastActivity = 0.0;
+
+    // Update notifier (only used when built with SV_UPDATE_REPO)
+    bool checkUpdates = true;
+    std::string skipVersion;        // a release the person chose to ignore
+    bool updateBannerHidden = false;  // "Remind me later": hidden until the next start
+    bool updateManual = false;      // the running check was started by "Check now"
+    std::string updateStatus;       // result line of a manual check
+    bool updateStatusOk = true;
+    bool updateAvailable = false;
+    std::string updateTag, updateUrl;
+    bool openUpdatePopup = false;
+#ifdef SV_UPDATE_REPO
+    updatecheck::Notifier notifier;
+#endif
 
     Target jobTarget = Target::Home;
 
@@ -239,19 +259,25 @@ void StartOperation(AppState& app) {
             std::string inPath = pathutil::CleanPath(app.path);
             if (inPath.empty()) throw std::runtime_error("Enter a file path first.");
             std::string outPath = pathutil::FileOutputPath(inPath, enc);
-            app.worker = std::thread([&app, secret, inPath, outPath, enc]() {
+            const bool destroy = enc && app.deleteOriginal;
+            const int passes = app.shredPasses;
+            app.worker = std::thread([&app, secret, inPath, outPath, enc, destroy, passes]() {
                 using pathutil::ToPath;
-                if (enc) vault::EncryptFile(secret, ToPath(inPath), ToPath(outPath), app.job);
-                else     vault::DecryptFile(secret, ToPath(inPath), ToPath(outPath), app.job);
+                if (destroy)  vault::EncryptAndShredOriginal(secret, ToPath(inPath), ToPath(outPath), passes, app.job);
+                else if (enc) vault::EncryptFile(secret, ToPath(inPath), ToPath(outPath), app.job);
+                else          vault::DecryptFile(secret, ToPath(inPath), ToPath(outPath), app.job);
             });
         } else {  // Folder
             std::string inPath = pathutil::CleanPath(app.path);
             if (inPath.empty()) throw std::runtime_error("Enter a folder path first.");
             std::string outPath = pathutil::FolderOutputPath(inPath, enc);
-            app.worker = std::thread([&app, secret, inPath, outPath, enc]() {
+            const bool destroy = enc && app.deleteOriginal;
+            const int passes = app.shredPasses;
+            app.worker = std::thread([&app, secret, inPath, outPath, enc, destroy, passes]() {
                 using pathutil::ToPath;
-                if (enc) vault::EncryptFolder(secret, ToPath(inPath), ToPath(outPath), app.job);
-                else     vault::DecryptFolder(secret, ToPath(inPath), ToPath(outPath), app.job);
+                if (destroy)  vault::EncryptAndShredOriginal(secret, ToPath(inPath), ToPath(outPath), passes, app.job);
+                else if (enc) vault::EncryptFolder(secret, ToPath(inPath), ToPath(outPath), app.job);
+                else          vault::DecryptFolder(secret, ToPath(inPath), ToPath(outPath), app.job);
             });
         }
     } catch (const std::exception& e) {
@@ -310,18 +336,23 @@ void StartChange(AppState& app) {
     try {
         std::vector<uint8_t> oldSecret = ReadSecretFrom(app.chgOldUseKey, app.chgOldPw, app.chgOldKey);
         if (oldSecret.empty()) throw std::runtime_error("Enter the current password or key file.");
+        const int op = app.manageMode;
         std::vector<uint8_t> newSecret;
-        if (app.chgNewUseKey) {
-            newSecret = ReadSecretFrom(true, "", app.chgNewKey);
-            if (newSecret.empty()) throw std::runtime_error("The new key file is empty.");
-        } else {
-            if (std::strcmp(app.chgNew1, app.chgNew2) != 0)
-                throw std::runtime_error("The two new passwords do not match.");
-            if (!app.chgNew1[0]) throw std::runtime_error("Enter a new password.");
-            newSecret = ReadSecretFrom(false, app.chgNew1, "");
+        if (op != 2) {  // removing a key needs no new one
+            if (app.chgNewUseKey) {
+                newSecret = ReadSecretFrom(true, "", app.chgNewKey);
+                if (newSecret.empty()) throw std::runtime_error("The new key file is empty.");
+            } else {
+                if (std::strcmp(app.chgNew1, app.chgNew2) != 0)
+                    throw std::runtime_error("The two new passwords do not match.");
+                if (!app.chgNew1[0]) throw std::runtime_error("Enter a new password.");
+                newSecret = ReadSecretFrom(false, app.chgNew1, "");
+            }
         }
-        app.worker = std::thread([&app, oldSecret, newSecret, p]() mutable {
-            vault::OpResult r = vault::ChangeSecret(oldSecret, newSecret, pathutil::ToPath(p));
+        app.worker = std::thread([&app, oldSecret, newSecret, p, op]() mutable {
+            vault::OpResult r = op == 0 ? vault::ChangeSecret(oldSecret, newSecret, pathutil::ToPath(p))
+                              : op == 1 ? vault::AddKeySlot(oldSecret, newSecret, pathutil::ToPath(p))
+                                        : vault::RemoveKeySlot(oldSecret, pathutil::ToPath(p));
             vault::SecureZero(oldSecret.data(), oldSecret.size());
             vault::SecureZero(newSecret.data(), newSecret.size());
             app.job.SetResult(r.ok, r.message);
@@ -367,7 +398,9 @@ void PollJob(AppState& app) {
             case Target::Hash:   label = "Hash"; break;
             case Target::Shred:  label = "Shred"; break;
             case Target::Verify: label = "Verify"; break;
-            case Target::Change: label = "Change password"; break;
+            case Target::Change:
+                label = app.manageMode == 1 ? "Add key" : app.manageMode == 2 ? "Remove key" : "Change password";
+                break;
         }
         AddLog(app, std::string(label) + ": " + app.job.result_text, app.job.ok);
 
@@ -463,6 +496,113 @@ void PillButton(const char* label, bool active, const ImVec2& size = ImVec2(0, 0
     ImGui::Button(label, size);
     if (active) ImGui::PopStyleColor(2);
 }
+
+// A four-segment strength bar with a word and, for weak passwords, one line of advice.
+// Shown only while encrypting or choosing a new password: it never blocks anything.
+void StrengthMeter(const char* password) {
+    if (!password[0]) return;
+    const strength::Result r = strength::Estimate(password);
+    static const ImVec4* const kLevelColor[] = {&theme::kRed, &theme::kRed, &theme::kGold, &theme::kGreen, &theme::kGreen};
+    const ImVec4 col = *kLevelColor[r.level];
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float segW = 34.0f, segH = 6.0f, gapW = 4.0f;
+    for (int i = 0; i < 4; i++) {
+        const bool filled = i < (r.level == 0 ? 1 : r.level);
+        const ImVec4 c = filled ? col : ImVec4(1, 1, 1, 0.12f);
+        dl->AddRectFilled(ImVec2(p.x + i * (segW + gapW), p.y + 6),
+                          ImVec2(p.x + i * (segW + gapW) + segW, p.y + 6 + segH),
+                          ImGui::ColorConvertFloat4ToU32(c), 3.0f);
+    }
+    ImGui::Dummy(ImVec2(4 * (segW + gapW), 18));
+    ImGui::SameLine();
+    ImGui::TextColored(col, "%s", r.label.c_str());
+    if (!r.hint.empty() && r.level <= 2) {
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
+        ImGui::TextWrapped("%s", r.hint.c_str());
+        ImGui::PopStyleColor();
+    }
+}
+
+// "v2.1.0" -> "2.1.0" (the form stored in the settings file)
+std::string TagToVersion(const std::string& tag) {
+    return (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) ? tag.substr(1) : tag;
+}
+
+#ifdef SV_UPDATE_REPO
+void StartUpdateCheck(AppState& app, bool manual) {
+    if (app.notifier.Busy()) return;
+    app.updateManual = manual;
+    if (manual) { app.updateStatus = "Checking..."; app.updateStatusOk = true; }
+    app.notifier.Start(SV_UPDATE_REPO, SV_VERSION);
+}
+
+// Moves a finished check's answer into the app state. Call once per frame.
+void PollUpdateCheck(AppState& app) {
+    updatecheck::Outcome o;
+    if (!app.notifier.TakeResult(o)) return;
+    using State = updatecheck::Outcome::State;
+    const bool manual = app.updateManual;
+    app.updateManual = false;
+    if (o.state == State::Available) {
+        // A release the person skipped stays quiet, unless they asked by pressing "Check now".
+        const bool skipped = !manual && TagToVersion(o.tag) == app.skipVersion;
+        app.updateAvailable = !skipped;
+        app.updateTag = o.tag;
+        app.updateUrl = o.url;
+        if (manual) { app.updateBannerHidden = false; app.updateStatus = "A newer version is available: " + o.tag + "."; app.updateStatusOk = true; }
+    } else if (manual) {
+        app.updateAvailable = false;
+        if (o.state == State::UpToDate) { app.updateStatus = "You have the newest version (" + o.tag + ")."; app.updateStatusOk = true; }
+        else { app.updateStatus = "Could not check: " + o.error; app.updateStatusOk = false; }
+    }
+}
+
+// The slim bar under the tabs, and the window it opens.
+void DrawUpdateBanner(AppState& app) {
+    if (!app.updateAvailable || app.updateBannerHidden) return;
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kGold);
+    ImGui::Text("A newer version is available: %s", app.updateTag.c_str());
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("DETAILS")) app.openUpdatePopup = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("LATER")) app.updateBannerHidden = true;
+    ImGui::Separator();
+}
+
+void DrawUpdatePopup(AppState& app) {
+    if (app.openUpdatePopup) { ImGui::OpenPopup("Update available"); app.openUpdatePopup = false; }
+    ImGui::SetNextWindowSize(ImVec2(520, 0));
+    if (!ImGui::BeginPopupModal("Update available", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+    ImGui::Text("You have version %s. The newest is %s.", SV_VERSION, app.updateTag.c_str());
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "The button below opens the release page on github.com in your browser. Nothing is downloaded or "
+        "installed by this program. Download the new version yourself, and check it before you run it: "
+        "the release page lists a SHA-256 checksum for every file, and each file carries a build "
+        "attestation you can check with  gh attestation verify <file> --repo NotDeathcookie/securevault");
+    ImGui::Spacing();
+    if (ImGui::Button("OPEN RELEASE PAGE", ImVec2(190, 32))) {
+        if (!updatecheck::OpenInBrowser(app.updateUrl)) {
+            app.updateStatus = "Could not open the browser. The page is: " + app.updateUrl;
+            app.updateStatusOk = false;
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("REMIND ME LATER", ImVec2(160, 32))) { app.updateBannerHidden = true; ImGui::CloseCurrentPopup(); }
+    ImGui::SameLine();
+    if (ImGui::Button("SKIP THIS VERSION", ImVec2(160, 32))) {
+        app.skipVersion = TagToVersion(app.updateTag);
+        app.updateAvailable = false;
+        ImGui::CloseCurrentPopup();
+    }
+    if (!app.updateStatus.empty() && !app.updateStatusOk)
+        ImGui::TextColored(theme::kRed, "%s", app.updateStatus.c_str());
+    ImGui::EndPopup();
+}
+#endif
 
 // A path text box with Browse button(s) on the same row. A path pasted with
 // surrounding quotes (Windows "Copy as path") has them removed right away.
@@ -570,6 +710,8 @@ settings::Ui SnapshotSettings(const AppState& a) {
     u.genDigits = a.genOpts.digits;
     u.genSymbols = a.genOpts.symbols;
     u.genWords = a.genWords;
+    u.checkUpdates = a.checkUpdates;
+    u.skipVersion = a.skipVersion;
     return u;
 }
 
@@ -585,6 +727,8 @@ void ApplySettings(AppState& a, const settings::Ui& u) {
     a.genOpts.digits = u.genDigits;
     a.genOpts.symbols = u.genSymbols;
     a.genWords = u.genWords;
+    a.checkUpdates = u.checkUpdates;
+    a.skipVersion = u.skipVersion;
 }
 
 }  // namespace
@@ -637,6 +781,9 @@ int main(int argc, char** argv) {
             AddLog(app, "Opened from Explorer: " + p, true);
         }
     }
+#ifdef SV_UPDATE_REPO
+    if (app.checkUpdates) StartUpdateCheck(app, false);
+#endif
     AddLog(app, SV_APP_NAME " " SV_VERSION " initialized. AES-256-GCM with Argon2id key derivation.", true);
 #ifdef SV_EXTRAS
     extras::Init();
@@ -723,6 +870,9 @@ int main(int argc, char** argv) {
         }
 
         PollJob(app);
+#ifdef SV_UPDATE_REPO
+        PollUpdateCheck(app);
+#endif
 
         ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
@@ -788,6 +938,10 @@ int main(int argc, char** argv) {
         }
         ImGui::Spacing();
         ImGui::Separator();
+#ifdef SV_UPDATE_REPO
+        DrawUpdateBanner(app);
+        DrawUpdatePopup(app);
+#endif
         ImGui::Spacing();
 
         ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -850,15 +1004,47 @@ int main(int argc, char** argv) {
                     ImGuiInputTextFlags pwFlags =
                         app.privateMode ? ImGuiInputTextFlags_Password : 0;
                     ImGui::InputText("##pw", app.password, sizeof(app.password), pwFlags);
+                    if (app.encryptDirection) StrengthMeter(app.password);
+                }
+
+                const bool canDestroy = app.encryptDirection && app.mode != Mode::Text;
+                if (canDestroy) {
+                    ImGui::Spacing();
+                    ImGui::Checkbox("Delete the original after encrypting", &app.deleteOriginal);
+                    if (app.deleteOriginal) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, theme::kGold);
+                        ImGui::TextWrapped(
+                            "The new file is checked first, and the original is destroyed (%d pass%s, set on the "
+                            "Tools tab) only if the check passes. On SSDs and some file systems this cannot "
+                            "be guaranteed to erase every trace.",
+                            app.shredPasses, app.shredPasses == 1 ? "" : "es");
+                        ImGui::PopStyleColor();
+                    }
                 }
 
                 ImGui::Spacing();
                 bool busy = JobBusy(app);
                 ImGui::BeginDisabled(busy);
+                const bool willDestroy = app.deleteOriginal && app.encryptDirection && app.mode != Mode::Text;
                 if (ImGui::Button(busy ? "WORKING..." : "START", ImVec2(140, 36))) {
-                    StartOperation(app);
+                    if (willDestroy) ImGui::OpenPopup("Destroy the original?");
+                    else StartOperation(app);
                 }
                 ImGui::EndDisabled();
+                if (ImGui::BeginPopupModal("Destroy the original?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                    ImGui::TextWrapped("After encrypting, the original %s will be permanently destroyed. "
+                                       "Make sure you will remember the password or still have the key file: "
+                                       "without it the data cannot be recovered.",
+                                       app.mode == Mode::Folder ? "folder and everything in it" : "file");
+                    ImGui::Spacing();
+                    if (ImGui::Button("ENCRYPT AND DESTROY", ImVec2(200, 32))) {
+                        ImGui::CloseCurrentPopup();
+                        StartOperation(app);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("CANCEL", ImVec2(120, 32))) ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                }
                 ImGui::SameLine();
                 ImGui::ProgressBar(app.job.progress.load(), ImVec2(-1, 20));
             }
@@ -1136,12 +1322,26 @@ int main(int argc, char** argv) {
             // ---------------- MANAGE: change password, right-click menu ----------------
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float leftW = (avail.x - gap) * 0.62f;
-            if (BeginCard("changecard", ImVec2(leftW, avail.y), "CHANGE PASSWORD")) {
+            static const char* kManageTitle[] = {"CHANGE PASSWORD", "ADD ANOTHER KEY", "REMOVE A KEY"};
+            const int op = app.manageMode;
+            if (BeginCard("changecard", ImVec2(leftW, avail.y), kManageTitle[op])) {
+                PillButton("CHANGE", op == 0, ImVec2(90, 26));
+                if (ImGui::IsItemClicked()) { app.manageMode = 0; app.manageStatus.clear(); }
+                ImGui::SameLine();
+                PillButton("ADD A KEY", op == 1, ImVec2(100, 26));
+                if (ImGui::IsItemClicked()) { app.manageMode = 1; app.manageStatus.clear(); }
+                ImGui::SameLine();
+                PillButton("REMOVE A KEY", op == 2, ImVec2(120, 26));
+                if (ImGui::IsItemClicked()) { app.manageMode = 2; app.manageStatus.clear(); }
+                ImGui::Spacing();
+
                 ImGui::TextColored(theme::kTextDim, "Encrypted file");
                 PathRow(app, "##chgfile", app.chgFile, sizeof(app.chgFile), true, false);
 
                 ImGui::Spacing();
-                ImGui::TextColored(theme::kTextDim, "Current password or key file");
+                ImGui::TextColored(theme::kTextDim, op == 2 ? "Password or key file of the key to remove"
+                                                            : op == 1 ? "A password or key file that already opens it"
+                                                                      : "Current password or key file");
                 ImGui::Checkbox("Use key file##chgold", &app.chgOldUseKey);
                 if (app.chgOldUseKey) {
                     PathRow(app, "##chgoldkey", app.chgOldKey, sizeof(app.chgOldKey), true, false);
@@ -1151,39 +1351,55 @@ int main(int argc, char** argv) {
                                              ImGuiInputTextFlags_Password);
                 }
 
-                ImGui::Spacing();
-                ImGui::TextColored(theme::kTextDim, "New password or key file");
-                ImGui::Checkbox("Use key file##chgnew", &app.chgNewUseKey);
-                if (app.chgNewUseKey) {
-                    PathRow(app, "##chgnewkey", app.chgNewKey, sizeof(app.chgNewKey), true, false);
-                } else {
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputTextWithHint("##chgnew1", "New password", app.chgNew1, sizeof(app.chgNew1),
-                                             ImGuiInputTextFlags_Password);
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputTextWithHint("##chgnew2", "Repeat new password", app.chgNew2, sizeof(app.chgNew2),
-                                             ImGuiInputTextFlags_Password);
+                if (op != 2) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(theme::kTextDim, op == 1 ? "The extra password or key file" : "New password or key file");
+                    ImGui::Checkbox("Use key file##chgnew", &app.chgNewUseKey);
+                    if (app.chgNewUseKey) {
+                        PathRow(app, "##chgnewkey", app.chgNewKey, sizeof(app.chgNewKey), true, false);
+                    } else {
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::InputTextWithHint("##chgnew1", "New password", app.chgNew1, sizeof(app.chgNew1),
+                                                 ImGuiInputTextFlags_Password);
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::InputTextWithHint("##chgnew2", "Repeat new password", app.chgNew2, sizeof(app.chgNew2),
+                                                 ImGuiInputTextFlags_Password);
+                        StrengthMeter(app.chgNew1);
+                    }
                 }
 
                 ImGui::Spacing();
                 const bool busy = JobBusy(app);
                 ImGui::BeginDisabled(busy);
-                if (ImGui::Button(busy ? "WORKING..." : "CHANGE PASSWORD", ImVec2(220, 36))) StartChange(app);
+                static const char* kManageButton[] = {"CHANGE PASSWORD", "ADD KEY", "REMOVE KEY"};
+                if (ImGui::Button(busy ? "WORKING..." : kManageButton[op], ImVec2(220, 36))) StartChange(app);
                 ImGui::EndDisabled();
                 if (!app.manageStatus.empty())
                     ImGui::TextColored(app.manageOk ? theme::kGreen : theme::kRed, "%s", app.manageStatus.c_str());
 
                 ImGui::Spacing();
-                ImGui::TextWrapped(
-                    "Only the file's header is rewritten, so this is instant for any file size and the "
-                    "encrypted data is never touched. It works on files made with version 2.0 or newer; "
-                    "older files must be decrypted and encrypted again first. Use the Generate tab for a "
-                    "strong new password.");
+                ImGui::TextWrapped("%s",
+                    op == 1 ? "A file can have up to 4 keys, and any one of them opens it. Use this to give a "
+                              "second person their own password, or to keep a key file as a spare."
+                  : op == 2 ? "Removes the key you enter above. The last remaining key cannot be removed, and "
+                              "the other keys keep working."
+                            : "Only the file's header is rewritten, so this is instant for any file size and the "
+                              "encrypted data is never touched. It works on files made with version 2.0 or newer; "
+                              "older files must be decrypted and encrypted again first. Use the Generate tab for a "
+                              "strong new password.");
+                if (op != 0)
+                    ImGui::TextColored(theme::kTextDim, "Only files made with version 2.0 or newer have key slots.");
             }
             EndCard();
 
             ImGui::SameLine();
-            if (BeginCard("shellcard", ImVec2(avail.x - leftW - gap, avail.y), "RIGHT-CLICK MENU")) {
+#ifdef SV_UPDATE_REPO
+            const float shellH = avail.y * 0.60f;
+#else
+            const float shellH = avail.y;
+#endif
+            ImGui::BeginGroup();
+            if (BeginCard("shellcard", ImVec2(avail.x - leftW - gap, shellH), "RIGHT-CLICK MENU")) {
                 const std::wstring appId = AsciiToWide(SV_APP_ID);
                 const std::wstring appName = AsciiToWide(SV_APP_NAME);
                 if (!app.shellKnown) {
@@ -1219,6 +1435,21 @@ int main(int argc, char** argv) {
                                    "remove and add it again. Select one item at a time.");
             }
             EndCard();
+#ifdef SV_UPDATE_REPO
+            if (BeginCard("updatecard", ImVec2(avail.x - leftW - gap, avail.y - shellH - gap), "UPDATES")) {
+                ImGui::Checkbox("Check for a newer version when the program starts", &app.checkUpdates);
+                ImGui::BeginDisabled(app.notifier.Busy());
+                if (ImGui::Button(app.notifier.Busy() ? "CHECKING..." : "CHECK NOW", ImVec2(150, 30))) StartUpdateCheck(app, true);
+                ImGui::EndDisabled();
+                if (!app.updateStatus.empty())
+                    ImGui::TextColored(app.updateStatusOk ? theme::kGreen : theme::kRed, "%s", app.updateStatus.c_str());
+                ImGui::TextColored(theme::kTextDim,
+                                   "One request to github.com asking for the newest release. It sends nothing "
+                                   "about you or your files, and nothing is downloaded or installed.");
+            }
+            EndCard();
+#endif
+            ImGui::EndGroup();
         }
 #ifdef SV_EXTRAS
         else if (app.activeTab == 5) {

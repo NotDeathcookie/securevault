@@ -1,5 +1,7 @@
 #include "vault.hpp"
 
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -1107,6 +1109,79 @@ void ShredPath(const fs::path& path, int passes, VaultJob& job) {
     } catch (const std::exception& e) {
         job.SetResult(false, std::string("Shred failed: ") + e.what());
     }
+}
+
+namespace {
+
+// Runs one stage of a multi-stage job on a private VaultJob, copying its progress into the
+// parent job's progress range [lo, hi] while it runs. Returns the stage's success and message.
+template <class Fn>
+bool RunStage(VaultJob& parent, float lo, float hi, std::string& message, Fn fn) {
+    VaultJob sub;
+    std::atomic<bool> stop{false};
+    std::thread forward([&]() {
+        while (!stop.load()) {
+            parent.progress = lo + (hi - lo) * sub.progress.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+    });
+    try {
+        fn(sub);
+    } catch (const std::exception& e) {
+        sub.SetResult(false, e.what());
+    }
+    stop = true;
+    forward.join();
+    parent.progress = hi;
+    std::lock_guard<std::mutex> lk(sub.result_mutex);
+    message = sub.result_text;
+    return sub.ok.load();
+}
+
+bool PathIsInside(const fs::path& child, const fs::path& folder) {
+    std::error_code ec;
+    fs::path c = fs::weakly_canonical(child, ec);
+    if (ec) return false;
+    fs::path f = fs::weakly_canonical(folder, ec);
+    if (ec) return false;
+    auto ci = c.begin();
+    for (auto fi = f.begin(); fi != f.end(); ++fi, ++ci)
+        if (ci == c.end() || *ci != *fi) return false;
+    return true;
+}
+
+}  // namespace
+
+void EncryptAndShredOriginal(const std::vector<uint8_t>& secret, const fs::path& in, const fs::path& out,
+                             int passes, VaultJob& job) {
+    std::error_code ec;
+    if (!fs::exists(in, ec)) { job.SetResult(false, "The original does not exist."); return; }
+    const bool isDir = fs::is_directory(in, ec);
+    if (isDir && PathIsInside(out, in)) {
+        job.SetResult(false, "The output file would be inside the folder that is about to be destroyed. "
+                             "Choose an output location outside it. Nothing was changed.");
+        return;
+    }
+
+    std::string msg;
+    bool ok = RunStage(job, 0.00f, 0.45f, msg, [&](VaultJob& j) {
+        if (isDir) EncryptFolder(secret, in, out, j); else EncryptFile(secret, in, out, j);
+    });
+    if (!ok) { job.SetResult(false, "Not encrypted, original kept: " + msg); return; }
+
+    ok = RunStage(job, 0.45f, 0.75f, msg, [&](VaultJob& j) { VerifyFile(secret, out, j); });
+    if (!ok) {
+        job.SetResult(false, "The new file did not check out, so the original was kept: " + msg);
+        return;
+    }
+
+    ok = RunStage(job, 0.75f, 1.00f, msg, [&](VaultJob& j) { ShredPath(in, passes, j); });
+    if (!ok) {
+        job.SetResult(false, "Encrypted and checked, but the original could not be destroyed: " + msg, out.string());
+        return;
+    }
+    job.SetResult(true, "Encrypted, checked, and permanently destroyed the original (" +
+                            std::to_string(passes) + (passes == 1 ? " pass)." : " passes)."), out.string());
 }
 
 }  // namespace vault

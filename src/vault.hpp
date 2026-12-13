@@ -128,4 +128,11 @@ std::string HashFile(const fs::path& path, HashAlgo algo, VaultJob& job);
 void ShredFile(const fs::path& path, int passes, VaultJob& job);
 void ShredPath(const fs::path& path, int passes, VaultJob& job);
 
+// Encrypts `in` (a file or a folder) to `out`, then re-reads the new file and checks it with the
+// same secret, and only then shreds the original. If any step before the shred fails, the original
+// is left exactly as it was. Refuses if `out` is inside the folder that would be shredded.
+// Shredding cannot be relied on to erase data on SSDs or copy-on-write filesystems.
+void EncryptAndShredOriginal(const std::vector<uint8_t>& secret, const fs::path& in, const fs::path& out,
+                             int passes, VaultJob& job);
+
 }  // namespace vault
