@@ -55,11 +55,16 @@ struct VaultJob {
     JobKind            kind = JobKind::None;
 
     // Overwrites the stored result text (it may hold decrypted text) and forgets it.
-    void WipeResult() {
-        std::lock_guard<std::mutex> lk(result_mutex);
+    // WipeResult takes the lock itself. A caller that already holds result_mutex must use
+    // WipeResultLocked instead, because locking the same mutex twice crashes or hangs.
+    void WipeResultLocked() {
         volatile char* p = result_text.empty() ? nullptr : &result_text[0];
         for (size_t i = 0; p && i < result_text.size(); i++) p[i] = 0;
         result_text.clear();
+    }
+    void WipeResult() {
+        std::lock_guard<std::mutex> lk(result_mutex);
+        WipeResultLocked();
     }
 
     void SetResult(bool success, const std::string& text, const std::string& out_path = "") {

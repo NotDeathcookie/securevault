@@ -239,6 +239,22 @@ static void TestShredOriginal() {
     CHECK(!j7.ok.load() && j7.done.load(), "missing original fails cleanly");
 }
 
+// Wiping a job's stored text, including from code that already holds the lock (the GUI's PollJob
+// does). Locking the same mutex twice crashed the windowed app on every text operation.
+static void TestWipeResult() {
+    VaultJob j;
+    j.SetResult(true, "decrypted secret text");
+    {
+        std::lock_guard<std::mutex> lk(j.result_mutex);
+        j.WipeResultLocked();  // must not try to lock again
+        CHECK(j.result_text.empty(), "WipeResultLocked clears the text while the lock is held");
+    }
+    j.SetResult(true, "more secret text");
+    j.WipeResult();
+    std::lock_guard<std::mutex> lk(j.result_mutex);
+    CHECK(j.result_text.empty(), "WipeResult clears the text");
+}
+
 int main() {
     SetDefaultKdfParams(Argon2Params{1024, 1, 1});
     std::random_device rd;
@@ -250,6 +266,7 @@ int main() {
     TestExtractAndCheck();
     TestSettingsFields();
     TestShredOriginal();
+    TestWipeResult();
 
     std::error_code ec;
     fs::remove_all(g_dir, ec);

@@ -444,7 +444,8 @@ void PollJob(AppState& app) {
                 break;
         }
         // The text now lives only in the result box, which auto-lock clears. Do not keep a second copy.
-        if (app.jobTarget == Target::Home && app.jobWasText) app.job.WipeResult();
+        // (result_mutex is already held by this function, so use the variant that does not lock again.)
+        if (app.jobTarget == Target::Home && app.jobWasText) app.job.WipeResultLocked();
     }
     app.progressHistory.push_back(app.job.running ? app.job.progress.load()
                                                     : (app.progressHistory.empty() ? 0.0f
