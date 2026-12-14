@@ -163,6 +163,7 @@ original_python_source.py   the original Python prototype, kept for reference
 This is a hobby project and has **not been independently audited**. Don't rely on it as the only copy of anything important.
 
 - The strength meter is a rough estimate that knows common words and patterns. A "Strong" rating is not a promise, and a low one is a suggestion, not a block.
+- Folders that contain links (symlinks or junctions) are refused for encryption, because a link could pull in a file from anywhere on the computer. Replace the link with the real file, or leave it out.
 - Removing a key from a file does not re-encrypt the data. Anyone who kept a copy of the file from before, and knew the removed password or key file, can still open that copy.
 - Secure shredding overwrites the file's contents, but on SSDs, journaling or copy-on-write filesystems, and synced folders (OneDrive, Dropbox), old copies of the data may still exist elsewhere. It is not a guarantee of unrecoverable deletion.
 - Files made by version 2.0 or newer cannot be opened by older versions of SecureVault.

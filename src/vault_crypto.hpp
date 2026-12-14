@@ -33,6 +33,9 @@ constexpr uint32_t kArgonMinMemoryKib = 8;
 constexpr uint32_t kArgonMaxMemoryKib = 1048576;  // 1 GiB
 constexpr uint32_t kArgonMaxIterations = 10;
 constexpr uint32_t kArgonMaxLanes = 4;
+// All key slots of one file together may not cost more than one slot at the limits above
+// (memory in KiB x iterations). Real files use 3 x 256 MiB x 4 slots at most, far below this.
+constexpr uint64_t kArgonMaxTotalCost = (uint64_t)kArgonMaxMemoryKib * kArgonMaxIterations;
 
 bool ValidArgon2Params(const Argon2Params& p);
 

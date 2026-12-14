@@ -79,6 +79,8 @@ struct AppState {
     // Operation selection (Home tab)
     Mode mode = Mode::Text;
     bool deleteOriginal = false;   // encrypt a file/folder, check the result, then destroy the original
+    bool jobWasText = false;       // the running/last Home job handled text, whose result must stay out of the log
+    bool jobWasEncrypt = false;
     bool encryptDirection = true;  // true = encrypt, false = decrypt
 
     char message[8192] = "";       // text mode input (plaintext or b64 payload)
@@ -238,9 +240,15 @@ void StartOperation(AppState& app) {
 
     Mode mode = app.mode;
     bool enc = app.encryptDirection;
+    app.jobWasText = (mode == Mode::Text);
+    app.jobWasEncrypt = enc;
 
     try {
         std::vector<uint8_t> secret = GetSecret(app);
+        // An empty password or an empty key file would make a file anyone can open.
+        if (enc && secret.empty())
+            throw std::runtime_error(app.useKeyfile ? "That key file is empty. Choose a different key file."
+                                                    : "Enter a password first. An empty password would not protect anything.");
 
         if (mode == Mode::Text) {
             // Text ops are effectively instant; still run off-thread for consistency.
@@ -402,7 +410,13 @@ void PollJob(AppState& app) {
                 label = app.manageMode == 1 ? "Add key" : app.manageMode == 2 ? "Remove key" : "Change password";
                 break;
         }
-        AddLog(app, std::string(label) + ": " + app.job.result_text, app.job.ok);
+        // The result of a text operation is the text itself (decrypted plaintext, or the encrypted
+        // block). It goes to the result box only, never into the activity log.
+        const bool textResult = app.jobTarget == Target::Home && app.jobWasText && app.job.ok;
+        AddLog(app, std::string(label) + ": " +
+                        (textResult ? std::string(app.jobWasEncrypt ? "text encrypted." : "text decrypted.")
+                                    : app.job.result_text),
+               app.job.ok);
 
         switch (app.jobTarget) {
             case Target::Home:
@@ -429,6 +443,8 @@ void PollJob(AppState& app) {
                 }
                 break;
         }
+        // The text now lives only in the result box, which auto-lock clears. Do not keep a second copy.
+        if (app.jobTarget == Target::Home && app.jobWasText) app.job.WipeResult();
     }
     app.progressHistory.push_back(app.job.running ? app.job.progress.load()
                                                     : (app.progressHistory.empty() ? 0.0f
@@ -451,6 +467,7 @@ void UpdateAutoLock(AppState& app, double now, bool activity) {
     Wipe(app.chgOldPw, sizeof(app.chgOldPw));
     Wipe(app.chgNew1, sizeof(app.chgNew1));
     Wipe(app.chgNew2, sizeof(app.chgNew2));
+    app.job.WipeResult();
     if (!app.clipboardCopied.empty()) app.clipboardClearAt = 0.0;  // clear the clipboard right away
     app.lastActivity = now;
     if (hadSecrets)

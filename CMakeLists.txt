@@ -140,7 +140,9 @@ if (SECUREVAULT_BUILD_TESTS)
     # (no network is used), so they build updatecheck.cpp too.
     add_executable(feature_tests tests/test_features.cpp src/updatecheck.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
     add_executable(mangle_tests tests/test_mangle.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
-    foreach(t feature_tests mangle_tests)
+    # Attack tests: planted links, guessable temp names, crafted archives, empty secrets, key file permissions.
+    add_executable(security_tests tests/test_security.cpp src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
+    foreach(t feature_tests mangle_tests security_tests)
         target_include_directories(${t} PRIVATE src)
         target_link_libraries(${t} PRIVATE Threads::Threads argon2ref)
         if (WIN32)

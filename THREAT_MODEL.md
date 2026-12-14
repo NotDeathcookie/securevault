@@ -56,6 +56,29 @@ This document says what that protects against and what it doesn't.
   uses the network.
 - **Password strength meter.** A rough, local estimate. It cannot know what an
   attacker knows about you, so treat it as advice.
+- **Links and planted files (local attacker, or a hostile folder).** Folder
+  encryption, folder restore, shredding and key file creation never follow a
+  symlink (or a Windows junction). A folder that contains a link is refused for
+  encryption, a link inside a restore destination stops the restore, and
+  shredding removes a link without touching what it points to. Temporary files
+  have unpredictable names and are created exclusively and privately, then
+  removed on every exit path. Small gap: between checking a path and opening it
+  there is a moment in which someone who can already write inside that same
+  folder could swap something in. Folders that other people can write to are
+  not a safe place to work.
+- **Hostile archives.** A folder archive is only trusted after it decrypts
+  correctly, but whoever knows the password could still craft a bad one. Every
+  length is checked against the real size of the archive, names that escape the
+  destination are refused, truncated or padded archives fail instead of being
+  reported as restored, and nothing may follow the end marker.
+- **Hostile key settings.** The Argon2 cost is stored in the file and has to be
+  read before the password can be checked. One key slot may ask for up to 1 GiB
+  and 10 passes, and all four slots together may not exceed that, so opening a
+  crafted file costs at most about one maximum-size derivation. That is still
+  slow and memory hungry, but it is bounded.
+- **Empty passwords.** Encrypting, changing and adding keys all refuse an empty
+  password or an empty key file. Older files made with an empty password can
+  still be opened.
 - **Secure deletion.** Shredding overwrites a file's contents once or a few
   times. On SSDs, journaling or copy-on-write filesystems, and synced folders,
   old copies of the data can survive. It is best effort, not a guarantee.
@@ -63,8 +86,9 @@ This document says what that protects against and what it doesn't.
   data is gone.
 - **Memory hygiene.** Keys are wiped after use on a best-effort basis, but they
   and your passwords are not locked in memory. Auto-lock clears the on-screen
-  password and text, but copies may remain in memory, the pagefile, or crash
-  dumps. Argon2id also needs 256 MiB of working memory while it runs.
+  password and text and the stored copy of the last result (decrypted text is
+  never written to the activity log), but copies may remain in memory, the
+  pagefile, or crash dumps. Argon2id also needs 256 MiB of working memory while it runs.
 - **Clipboard.** A copied generated password is cleared after 30 seconds only if
   the clipboard still holds it. Clipboard history tools (such as Win+V) may keep
   their own copy.

@@ -54,6 +54,14 @@ struct VaultJob {
     std::string        output_path;        // where output landed, if any
     JobKind            kind = JobKind::None;
 
+    // Overwrites the stored result text (it may hold decrypted text) and forgets it.
+    void WipeResult() {
+        std::lock_guard<std::mutex> lk(result_mutex);
+        volatile char* p = result_text.empty() ? nullptr : &result_text[0];
+        for (size_t i = 0; p && i < result_text.size(); i++) p[i] = 0;
+        result_text.clear();
+    }
+
     void SetResult(bool success, const std::string& text, const std::string& out_path = "") {
         std::lock_guard<std::mutex> lk(result_mutex);
         ok = success;

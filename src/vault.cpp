@@ -9,14 +9,110 @@
 #include <stdexcept>
 
 #if defined(_WIN32)
-  #include <process.h>  // _getpid
-  #define VAULT_GETPID() _getpid()
+  #ifndef NOMINMAX
+  #define NOMINMAX
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  #include <fcntl.h>
+  #include <io.h>
+  #include <share.h>
+  #include <sys/stat.h>
 #else
-  #include <unistd.h>   // getpid
-  #define VAULT_GETPID() ::getpid()
+  #include <fcntl.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
 #endif
 
 namespace vault {
+
+// ---- safe file-system helpers ------------------------------------------------
+//
+// Attackers can plant links (symlinks, and on Windows junctions) and guess file names. These
+// helpers make sure this program never writes through a link it did not create, and never
+// uses a temporary file name somebody else could have predicted.
+
+// True for a symlink, and on Windows also for a junction. Never follows the link.
+static bool IsLinkLike(const fs::path& p) {
+    std::error_code ec;
+    fs::file_status st = fs::symlink_status(p, ec);
+    if (!ec && st.type() == fs::file_type::symlink) return true;
+#if defined(_WIN32)
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(p.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        FindClose(h);
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT))
+            return true;
+    }
+#endif
+    return false;
+}
+
+static std::string RandomHex(size_t nbytes) {
+    static const char* d = "0123456789abcdef";
+    auto r = RandomBytes(nbytes);
+    std::string s;
+    for (uint8_t b : r) { s += d[b >> 4]; s += d[b & 15]; }
+    return s;
+}
+
+// Creates a brand-new empty file that is private to the current user. Fails if the name is
+// already taken, including when it is a (possibly dangling) link.
+static bool CreateExclusive(const fs::path& p) {
+#if defined(_WIN32)
+    int fd = -1;
+    if (_wsopen_s(&fd, p.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _SH_DENYNO,
+                  _S_IREAD | _S_IWRITE) != 0 || fd < 0)
+        return false;
+    _close(fd);
+    return true;
+#else
+    int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    ::close(fd);
+    return true;
+#endif
+}
+
+// A temporary file with an unpredictable name, created exclusively, removed when this object
+// goes away (on every exit path, including exceptions). If `wipe` is set the contents are
+// overwritten first, for temporaries that hold plaintext.
+class TempFile {
+public:
+    TempFile() = default;
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+    ~TempFile() { Cleanup(); }
+
+    bool Reserve(const fs::path& dir, const std::string& prefix, const std::string& suffix, bool wipeContents) {
+        wipe_ = wipeContents;
+        fs::path d = dir.empty() ? fs::path(".") : dir;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            fs::path p = d / (prefix + RandomHex(12) + suffix);
+            if (CreateExclusive(p)) { path_ = p; active_ = true; return true; }
+        }
+        return false;
+    }
+    const fs::path& path() const { return path_; }
+    void Release() { active_ = false; }  // the file was renamed to its final name
+    void Cleanup() {
+        if (!active_) return;
+        active_ = false;
+        std::error_code ec;
+        if (wipe_ && !IsLinkLike(path_)) {
+            try { VaultJob scratch; ShredFile(path_, 1, scratch); } catch (...) {}
+        }
+        fs::remove(path_, ec);
+    }
+
+private:
+    fs::path path_;
+    bool active_ = false, wipe_ = false;
+};
 
 // ---- base64 -----------------------------------------------------------
 
@@ -195,6 +291,20 @@ static void FillUnusedSlot(uint8_t* out) {
 static bool UnlockV3(const std::vector<uint8_t>& secret, const uint8_t* header,
                      std::array<uint8_t, kKeyLen>& fk, int& slot_index, std::string& err) {
     bool any_used = false, any_unsupported = false;
+    // The settings come from the file, before the password can be checked. One slot at the
+    // limits is allowed, but a file may not stack several of them to tie the computer up.
+    uint64_t total_cost = 0;
+    for (size_t i = 0; i < kSlotCount; i++) {
+        const uint8_t* slot = header + kFixedLen3 + i * kSlotSize;
+        if (slot[0] != kKdfArgon2id) continue;
+        Argon2Params sp = SlotParams(slot);
+        if (ValidArgon2Params(sp)) total_cost += (uint64_t)sp.memory_kib * sp.iterations;
+    }
+    if (total_cost > kArgonMaxTotalCost) {
+        err = "This file asks for unusually expensive unlocking settings, so it was not opened. "
+              "Files made by this program never do this; the file may have been crafted or damaged.";
+        return false;
+    }
     for (size_t i = 0; i < kSlotCount; i++) {
         const uint8_t* slot = header + kFixedLen3 + i * kSlotSize;
         if (slot[0] != kKdfArgon2id) continue;
@@ -235,6 +345,7 @@ constexpr uint8_t kTextVersion = 2;
 constexpr size_t kTextPrefixLen = 4 + 1 + 4 + 4 + 1 + kSaltLen;  // 30
 
 std::string EncryptText(const std::vector<uint8_t>& secret, const std::string& plaintext) {
+    if (secret.empty()) throw std::runtime_error("The password or key file is empty.");
     auto salt = RandomBytes(kSaltLen);
     auto nonce = RandomBytes(kNonceLen);
     uint8_t prefix[kTextPrefixLen];
@@ -301,14 +412,20 @@ std::string DecryptText(const std::vector<uint8_t>& secret, const std::string& p
 
 void EncryptFile(const std::vector<uint8_t>& secret, const fs::path& in, const fs::path& out,
                   VaultJob& job) {
+    if (secret.empty()) { job.SetResult(false, "The password or key file is empty."); return; }
     std::error_code ec;
     uint64_t total_size = fs::file_size(in, ec);
     if (ec) { job.SetResult(false, "Could not stat input file: " + ec.message()); return; }
 
     // Write to a temp name and rename on success, so a failed run never leaves
-    // a half-written file under the real name.
-    fs::path tmp = out;
-    tmp += ".part";
+    // a half-written file under the real name. The temp name is unpredictable and created
+    // exclusively, so nobody can pre-plant a link there.
+    TempFile part;
+    if (!part.Reserve(out.parent_path(), out.filename().string() + ".", ".part", false)) {
+        job.SetResult(false, "Could not open input/output file.");
+        return;
+    }
+    const fs::path tmp = part.path();
 
     std::ifstream fin(in, std::ios::binary);
     std::ofstream fout(tmp, std::ios::binary);
@@ -363,6 +480,7 @@ void EncryptFile(const std::vector<uint8_t>& secret, const fs::path& in, const f
 
         fs::remove(out, ec);
         fs::rename(tmp, out);
+        part.Release();
         job.progress = 1.0f;
         job.SetResult(true, "File encrypted successfully.", out.string());
     } catch (const std::exception& e) {
@@ -523,8 +641,12 @@ void DecryptFile(const std::vector<uint8_t>& secret, const fs::path& in, const f
     uint64_t total_size = fs::file_size(in, ec);
     if (ec) { job.SetResult(false, "Could not stat input file: " + ec.message()); return; }
 
-    fs::path tmp = out;
-    tmp += ".part";
+    TempFile part;  // unpredictable name, exclusive creation (see EncryptFile)
+    if (!part.Reserve(out.parent_path(), out.filename().string() + ".", ".part", false)) {
+        job.SetResult(false, "Could not open input/output file.");
+        return;
+    }
+    const fs::path tmp = part.path();
 
     std::ifstream fin(in, std::ios::binary);
     std::ofstream fout(tmp, std::ios::binary);
@@ -544,6 +666,7 @@ void DecryptFile(const std::vector<uint8_t>& secret, const fs::path& in, const f
 
         fs::remove(out, ec);
         fs::rename(tmp, out);
+        part.Release();
         job.progress = 1.0f;
         job.SetResult(true, "File decrypted successfully." + note, out.string());
     } catch (const std::exception& e) {
@@ -649,6 +772,7 @@ static size_t WriteVerifiedSlot(std::fstream& f, const uint8_t* header, const st
 
 OpResult ChangeSecret(const std::vector<uint8_t>& old_secret, const std::vector<uint8_t>& new_secret,
                       const fs::path& file) {
+    if (new_secret.empty()) return {false, "The new password or key file is empty."};
     try {
         std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
         if (!f) return {false, "Could not open the file for writing."};
@@ -673,6 +797,7 @@ OpResult ChangeSecret(const std::vector<uint8_t>& old_secret, const std::vector<
 
 OpResult AddKeySlot(const std::vector<uint8_t>& existing_secret, const std::vector<uint8_t>& added_secret,
                     const fs::path& file) {
+    if (added_secret.empty()) return {false, "The password or key file to add is empty."};
     try {
         std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
         if (!f) return {false, "Could not open the file for writing."};
@@ -727,76 +852,94 @@ static void WriteU64(std::ofstream& f, uint64_t v) {
     for (int i = 0; i < 8; i++) b[i] = uint8_t(v >> (8 * (7 - i)));
     f.write(reinterpret_cast<const char*>(b), 8);
 }
-static uint16_t ReadU16(std::ifstream& f) {
-    uint8_t b[2];
-    f.read(reinterpret_cast<char*>(b), 2);
-    if (f.gcount() != 2) return 0;
-    return (uint16_t(b[0]) << 8) | b[1];
-}
-static uint64_t ReadU64(std::ifstream& f) {
-    uint8_t b[8];
-    f.read(reinterpret_cast<char*>(b), 8);
-    uint64_t v = 0;
-    for (int i = 0; i < 8; i++) v = (v << 8) | b[i];
-    return v;
+// Reads exactly n bytes. False if the archive ends early.
+static bool ReadExact(std::ifstream& f, void* dst, uint64_t n) {
+    f.read(static_cast<char*>(dst), (std::streamsize)n);
+    return (uint64_t)f.gcount() == n;
 }
 
-// The temporary archive holds the folder's plaintext, so overwrite it once
-// before deleting (best effort; see the shredding caveats in the README).
-static void RemoveTempPlaintext(const fs::path& p) {
-    std::error_code ec;
-    try {
-        VaultJob scratch;
-        ShredFile(p, 1, scratch);
-    } catch (...) {
+// Checks one entry name from an archive. Returns an empty string if it is fine.
+static std::string CheckEntryName(const std::string& rel) {
+    if (rel.empty()) return "an entry has no name";
+    if (rel.find('\0') != std::string::npos) return "an entry name contains a null character";
+    fs::path relp(rel);
+    if (relp.is_absolute() || relp.has_root_name() || relp.has_root_directory())
+        return "an entry name is an absolute path";
+    for (const auto& part : relp) {
+        if (part == "..") return "an entry name goes up a folder";
+#if defined(_WIN32)
+        if (part.string().find(':') != std::string::npos) return "an entry name contains a colon";
+#endif
     }
-    fs::remove(p, ec);
+    return "";
 }
 
 void EncryptFolder(const std::vector<uint8_t>& secret, const fs::path& folder,
                     const fs::path& out, VaultJob& job) {
     try {
+        if (secret.empty()) throw std::runtime_error("The password or key file is empty.");
         fs::path abs_folder = fs::absolute(folder);
-        fs::path temp_archive = fs::temp_directory_path() /
-                                 ("securevault_archive_" + std::to_string(VAULT_GETPID()) + ".bin");
+        if (IsLinkLike(abs_folder))
+            throw std::runtime_error("The selected folder is a link. Choose the real folder instead.");
 
+        // Links are refused rather than followed: a link inside the folder could point to a file
+        // anywhere on the computer, and that file would silently end up in the archive.
         std::vector<fs::path> files;
-        for (auto& p : fs::recursive_directory_iterator(abs_folder)) {
-            if (p.is_regular_file()) files.push_back(p.path());
+        for (auto it = fs::recursive_directory_iterator(abs_folder); it != fs::recursive_directory_iterator(); ++it) {
+            if (IsLinkLike(it->path()))
+                throw std::runtime_error("The folder contains a link (" +
+                                         fs::relative(it->path(), abs_folder).generic_string() +
+                                         "). Links are not supported because they can point outside the folder. "
+                                         "Remove it or replace it with the real file, then try again.");
+            std::error_code sec;
+            if (it->symlink_status(sec).type() == fs::file_type::regular) files.push_back(it->path());
         }
 
+        TempFile temp;
+        if (!temp.Reserve(fs::temp_directory_path(), "securevault_archive_", ".bin", true))
+            throw std::runtime_error("Could not create a temporary file.");
+
         {
-            std::ofstream fout(temp_archive, std::ios::binary);
+            std::ofstream fout(temp.path(), std::ios::binary);
             if (!fout) throw std::runtime_error("Could not create temporary archive.");
             size_t n = files.size(), i = 0;
+            std::vector<char> buf(kChunkSize);
             for (auto& fp : files) {
                 std::string rel = fs::relative(fp, abs_folder).generic_string();
+                if (rel.empty() || rel.size() > 65535)
+                    throw std::runtime_error("A file name in the folder is too long to store.");
                 WriteU16(fout, (uint16_t)rel.size());
-                fout.write(rel.data(), rel.size());
+                fout.write(rel.data(), (std::streamsize)rel.size());
 
-                uint64_t fsize = fs::file_size(fp);
+                std::error_code fec;
+                uint64_t fsize = fs::file_size(fp, fec);
+                if (fec) throw std::runtime_error("Could not read the size of " + rel);
                 WriteU64(fout, fsize);
 
                 std::ifstream fin(fp, std::ios::binary);
-                std::vector<char> buf(kChunkSize);
+                if (!fin) throw std::runtime_error("Could not open " + rel);
                 uint64_t remaining = fsize;
                 while (remaining > 0) {
                     std::streamsize to_read = (std::streamsize)std::min<uint64_t>(remaining, kChunkSize);
-                    fin.read(buf.data(), to_read);
+                    if (!ReadExact(fin, buf.data(), (uint64_t)to_read))
+                        throw std::runtime_error(rel + " changed while it was being read. Try again.");
                     fout.write(buf.data(), to_read);
+                    if (!fout) throw std::runtime_error("Write failed (disk full?).");
                     remaining -= (uint64_t)to_read;
                 }
                 i++;
                 job.progress = n > 0 ? 0.3f * ((float)i / (float)n) : 0.3f;  // archiving = first 30%
             }
             WriteU16(fout, 0);  // terminator
+            fout.flush();
+            if (!fout) throw std::runtime_error("Write failed (disk full?).");
         }
 
         // Encrypt the archive; remaining 70% of progress comes from EncryptFile.
         VaultJob sub;
-        EncryptFile(secret, temp_archive, out, sub);
+        EncryptFile(secret, temp.path(), out, sub);
         job.progress = 0.3f + 0.7f * sub.progress.load();
-        RemoveTempPlaintext(temp_archive);
+        temp.Cleanup();
 
         if (sub.ok) {
             job.progress = 1.0f;
@@ -812,52 +955,92 @@ void EncryptFolder(const std::vector<uint8_t>& secret, const fs::path& folder,
 void DecryptFolder(const std::vector<uint8_t>& secret, const fs::path& archive,
                     const fs::path& out_folder, VaultJob& job) {
     try {
-        fs::path temp_archive = fs::temp_directory_path() /
-                                 ("securevault_restore_" + std::to_string(VAULT_GETPID()) + ".bin");
+        TempFile temp;
+        if (!temp.Reserve(fs::temp_directory_path(), "securevault_restore_", ".bin", true))
+            throw std::runtime_error("Could not create a temporary file.");
 
         VaultJob sub;
-        DecryptFile(secret, archive, temp_archive, sub);
+        DecryptFile(secret, archive, temp.path(), sub);
         job.progress = 0.6f * sub.progress.load();
         if (!sub.ok) {
-            RemoveTempPlaintext(temp_archive);
             job.SetResult(false, sub.result_text);
             return;
         }
 
         fs::create_directories(out_folder);
-        std::ifstream fin(temp_archive, std::ios::binary);
+        std::error_code sec;
+        const uint64_t archive_size = fs::file_size(temp.path(), sec);
+        if (sec) throw std::runtime_error("Could not reopen decrypted archive.");
+        std::ifstream fin(temp.path(), std::ios::binary);
         if (!fin) throw std::runtime_error("Could not reopen decrypted archive.");
 
+        const char* kCorrupt = "The archive is damaged or was not made by this program.";
+        uint64_t pos = 0;  // bytes consumed so far; every length is checked against what is really left
+        std::vector<char> buf(kChunkSize);
         while (true) {
-            uint16_t path_len = ReadU16(fin);
-            if (path_len == 0) break;
+            uint8_t b2[2];
+            if (archive_size - pos < 2 || !ReadExact(fin, b2, 2)) throw std::runtime_error(kCorrupt);
+            pos += 2;
+            uint16_t path_len = (uint16_t(b2[0]) << 8) | b2[1];
+            if (path_len == 0) break;  // explicit terminator
+
+            if (archive_size - pos < (uint64_t)path_len + 8) throw std::runtime_error(kCorrupt);
             std::string rel(path_len, '\0');
-            fin.read(rel.data(), path_len);
-            uint64_t fsize = ReadU64(fin);
+            uint8_t b8[8];
+            if (!ReadExact(fin, rel.data(), path_len) || !ReadExact(fin, b8, 8)) throw std::runtime_error(kCorrupt);
+            pos += (uint64_t)path_len + 8;
+            uint64_t fsize = 0;
+            for (int i = 0; i < 8; i++) fsize = (fsize << 8) | b8[i];
+            // A file cannot be larger than what is left of the archive. This also stops a crafted
+            // size from making the loop below write forever.
+            if (fsize > archive_size - pos) throw std::runtime_error(kCorrupt);
 
+            std::string why = CheckEntryName(rel);
+            if (!why.empty()) throw std::runtime_error("Archive contains an unsafe entry (" + why + ").");
             fs::path relp(rel);
-            bool unsafe = rel.empty() || relp.is_absolute() || relp.has_root_name() ||
-                          relp.has_root_directory();
-            for (const auto& part : relp)
-                if (part == "..") unsafe = true;
-            if (unsafe || !fin) throw std::runtime_error("Archive contains an unsafe or corrupt entry.");
 
-            fs::path dest = out_folder / relp;
-            fs::create_directories(dest.parent_path());
+            // Walk down from the chosen folder one level at a time. Nothing on the way may be a
+            // link: a link already sitting in the destination could lead anywhere.
+            fs::path cur = out_folder;
+            fs::path parent = relp.parent_path();
+            for (const auto& part : parent) {
+                cur /= part;
+                std::error_code e1;
+                fs::file_status st = fs::symlink_status(cur, e1);
+                if (st.type() == fs::file_type::not_found) {
+                    if (!fs::create_directory(cur, e1)) throw std::runtime_error("Could not create a folder for " + rel);
+                } else if (IsLinkLike(cur) || st.type() != fs::file_type::directory) {
+                    throw std::runtime_error("Refusing to extract " + rel + ": a link or file is in the way inside the destination folder.");
+                }
+            }
+            fs::path dest = cur / relp.filename();
+            {
+                std::error_code e2;
+                fs::file_status dst = fs::symlink_status(dest, e2);
+                if (dst.type() != fs::file_type::not_found && (IsLinkLike(dest) || dst.type() != fs::file_type::regular))
+                    throw std::runtime_error("Refusing to overwrite " + rel + ": it is a link or not a regular file.");
+            }
+
             std::ofstream fout(dest, std::ios::binary);
-            std::vector<char> buf(kChunkSize);
+            if (!fout) throw std::runtime_error("Could not create " + rel);
             uint64_t remaining = fsize;
             while (remaining > 0) {
                 std::streamsize to_read = (std::streamsize)std::min<uint64_t>(remaining, kChunkSize);
-                fin.read(buf.data(), to_read);
+                if (!ReadExact(fin, buf.data(), (uint64_t)to_read)) throw std::runtime_error(kCorrupt);
                 fout.write(buf.data(), to_read);
+                if (!fout) throw std::runtime_error("Write failed (disk full?).");
                 remaining -= (uint64_t)to_read;
             }
+            fout.flush();
+            fout.close();
+            if (fout.fail()) throw std::runtime_error("Write failed (disk full?).");
+            pos += fsize;
             job.progress = std::min(1.0f, job.progress.load() + 0.02f);
         }
+        if (pos != archive_size) throw std::runtime_error(kCorrupt);  // nothing may follow the terminator
 
         fin.close();
-        RemoveTempPlaintext(temp_archive);
+        temp.Cleanup();
         job.progress = 1.0f;
         job.SetResult(true, "Folder restored successfully.", out_folder.string());
     } catch (const std::exception& e) {
@@ -1051,7 +1234,13 @@ std::string HashFile(const fs::path& path, HashAlgo algo, VaultJob& job) {
 
 void ShredFile(const fs::path& path, int passes, VaultJob& job) {
     std::error_code ec;
-    if (!fs::exists(path, ec)) return;
+    fs::file_status lst = fs::symlink_status(path, ec);
+    if (ec || lst.type() == fs::file_type::not_found) return;
+    // A link is removed, never followed: overwriting what it points to would destroy a file
+    // the person never chose.
+    if (IsLinkLike(path)) { fs::remove(path, ec); return; }
+    if (lst.type() != fs::file_type::regular)
+        throw std::runtime_error("Not a regular file, so it was not shredded: " + path.string());
     uint64_t size = fs::file_size(path, ec);
     uint64_t total_work = std::max<uint64_t>(size * (uint64_t)passes, 1);
     uint64_t completed = 0;
@@ -1079,12 +1268,27 @@ void ShredFile(const fs::path& path, int passes, VaultJob& job) {
 void ShredPath(const fs::path& path, int passes, VaultJob& job) {
     try {
         std::error_code ec;
-        if (!fs::exists(path, ec)) { job.SetResult(false, "Path does not exist."); return; }
+        fs::file_status top = fs::symlink_status(path, ec);
+        if (ec || top.type() == fs::file_type::not_found) { job.SetResult(false, "Path does not exist."); return; }
 
-        if (fs::is_directory(path, ec)) {
-            std::vector<fs::path> files;
-            for (auto& p : fs::recursive_directory_iterator(path))
-                if (p.is_regular_file()) files.push_back(p.path());
+        // The chosen path itself is a link: remove only the link.
+        if (IsLinkLike(path)) {
+            fs::remove(path, ec);
+            job.progress = 1.0f;
+            job.SetResult(true, "That path was a link. Only the link was removed; what it pointed to was not touched.");
+            return;
+        }
+
+        size_t links_removed = 0;
+        if (top.type() == fs::file_type::directory) {
+            std::vector<fs::path> files, links, dirs;
+            for (auto it = fs::recursive_directory_iterator(path); it != fs::recursive_directory_iterator(); ++it) {
+                std::error_code sec;
+                if (IsLinkLike(it->path())) { links.push_back(it->path()); continue; }
+                fs::file_type t = it->symlink_status(sec).type();
+                if (t == fs::file_type::regular) files.push_back(it->path());
+                else if (t == fs::file_type::directory) dirs.push_back(it->path());
+            }
 
             size_t n = files.size();
             for (size_t i = 0; i < n; i++) {
@@ -1092,9 +1296,8 @@ void ShredPath(const fs::path& path, int passes, VaultJob& job) {
                 ShredFile(files[i], passes, sub);
                 job.progress = n > 0 ? (float)i / (float)n : 1.0f;
             }
-            std::vector<fs::path> dirs;
-            for (auto& p : fs::recursive_directory_iterator(path))
-                if (p.is_directory()) dirs.push_back(p.path());
+            // Links inside the folder are deleted as links. Their targets are never opened.
+            for (auto& l : links) { fs::remove(l, ec); links_removed++; }
             std::sort(dirs.begin(), dirs.end(),
                       [](const fs::path& a, const fs::path& b) {
                           return a.string().size() > b.string().size();
@@ -1105,7 +1308,12 @@ void ShredPath(const fs::path& path, int passes, VaultJob& job) {
             ShredFile(path, passes, job);
         }
         job.progress = 1.0f;
-        job.SetResult(true, "Target permanently destroyed.");
+        std::string done = "Target permanently destroyed.";
+        if (links_removed)
+            done += " " + std::to_string(links_removed) + (links_removed == 1 ? " link" : " links") +
+                    " inside it " + (links_removed == 1 ? "was" : "were") +
+                    " removed without touching what they pointed to.";
+        job.SetResult(true, done);
     } catch (const std::exception& e) {
         job.SetResult(false, std::string("Shred failed: ") + e.what());
     }

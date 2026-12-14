@@ -1,3 +1,8 @@
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "generator.hpp"
 
 #include "vault_crypto.hpp"
@@ -87,19 +92,34 @@ double PassphraseBits(int words) { return words * std::log2((double)kWordCount);
 bool WriteKeyFile(const std::filesystem::path& path, size_t bytes, std::string& error) {
     try {
         auto data = vault::RandomBytes(bytes);
+#if !defined(_WIN32)
+        // Created private from the first moment (not made world-readable and fixed up afterwards),
+        // and never through a link someone left at that name.
+        int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) { error = "Could not create the file."; return false; }
+        bool ok = ::fchmod(fd, 0600) == 0;  // also tightens a file that already existed
+        size_t off = 0;
+        while (ok && off < data.size()) {
+            ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+            if (w <= 0) ok = false; else off += (size_t)w;
+        }
+        if (ok) ok = ::fsync(fd) == 0;
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            std::error_code rec;
+            std::filesystem::remove(path, rec);
+            error = "Could not write the key file securely (disk full or no permission).";
+            return false;
+        }
+        return true;
+#endif
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f) { error = "Could not create the file."; return false; }
         f.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
         f.flush();
         if (!f) { error = "Write failed (disk full or no permission)."; return false; }
         f.close();
-#if !defined(_WIN32)
-        std::error_code ec;  // owner read/write only, like an SSH key
-        std::filesystem::permissions(path, std::filesystem::perms::owner_read |
-                                               std::filesystem::perms::owner_write,
-                                     std::filesystem::perm_options::replace, ec);
-#endif
-        return true;
+        return true;  // Windows: the file inherits the folder's permissions (normally just you and admins)
     } catch (const std::exception& e) {
         error = e.what();
         return false;
