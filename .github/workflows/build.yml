@@ -44,6 +44,7 @@ jobs:
           ./build/vault_tests.exe
           ./build/feature_tests.exe
           ./build/mangle_tests.exe
+          ./build/security_tests.exe
       - name: CLI smoke test
         run: |
           cd build
@@ -96,6 +97,7 @@ jobs:
           ./build/vault_tests
           ./build/feature_tests
           ./build/mangle_tests
+          ./build/security_tests
       - name: CLI end-to-end checks (addkey, rmkey, --shred-original)
         run: CLI=./build/securevault-cli sh tests/cli_extra.sh
       - name: CLI smoke test
@@ -141,12 +143,13 @@ jobs:
           cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DSECUREVAULT_BUILD_TESTS=ON \
             -DCMAKE_C_FLAGS="$SAN" -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
       - name: Build
-        run: cmake --build build-asan --target vault_tests feature_tests mangle_tests securevault-cli -j
+        run: cmake --build build-asan --target vault_tests feature_tests mangle_tests security_tests securevault-cli -j
       - name: Run tests
         run: |
           ./build-asan/vault_tests
           ./build-asan/feature_tests
           ./build-asan/mangle_tests
+          ./build-asan/security_tests
         env:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
