@@ -16,6 +16,10 @@
   #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
+  // windows.h turns these two names into EncryptFileW / DecryptFileW (its own file-encryption API),
+  // which would silently rename OUR functions in this file and break linking.
+  #undef EncryptFile
+  #undef DecryptFile
   #include <fcntl.h>
   #include <io.h>
   #include <share.h>
