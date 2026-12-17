@@ -127,3 +127,37 @@ bool WriteKeyFile(const std::filesystem::path& path, size_t bytes, std::string& 
 }
 
 }  // namespace generator
+
+namespace generator {
+
+vault::OpResult CreateRecoveryKey(const std::vector<uint8_t>& existing_secret,
+                                  const std::filesystem::path& encrypted_file,
+                                  const std::filesystem::path& key_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::symlink_status(key_path, ec).type() != fs::file_type::not_found)
+        return {false, "A file already exists at that name. Choose a new name so nothing is replaced."};
+    std::string err;
+    if (!WriteKeyFile(key_path, 64, err)) return {false, err};
+
+    std::vector<uint8_t> key;
+    {
+        std::ifstream f(key_path, std::ios::binary);
+        key.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    vault::OpResult r = key.size() == 64 ? vault::AddKeySlot(existing_secret, key, encrypted_file)
+                                         : vault::OpResult{false, "The recovery key could not be written."};
+    vault::SecureZero(key.data(), key.size());
+    if (!r.ok) {
+        fs::remove(key_path, ec);  // no half-made recovery key left lying around
+        return r;
+    }
+    std::string where = key_path.string();
+    std::string msg = "Recovery key saved to " + where + ". Anyone who has it can open the file, so keep it "
+                      "somewhere safe and separate, such as a USB drive.";
+    if (fs::absolute(key_path).parent_path() == fs::absolute(encrypted_file).parent_path())
+        msg += " It is in the same folder as the encrypted file right now: move it somewhere else.";
+    return {true, msg};
+}
+
+}  // namespace generator

@@ -81,6 +81,19 @@ cp orig.txt q.txt; echo old > q.enc
 $CLI encrypt q.txt -o q.enc --password-env PW1 --shred-original --yes >/dev/null 2>&1; chk $? 1 "existing output refused without --force"
 [ -e q.txt ]; chk $? 0 "original kept when output exists"
 
+# recovery key
+cp orig.txt r.txt
+$CLI encrypt r.txt -o r.enc --password-env PW1 >/dev/null 2>&1
+$CLI recoverykey r.enc rec.key --password-env PW1 >/dev/null 2>&1; chk $? 0 "recoverykey creates a key"
+[ "$(wc -c < rec.key | tr -d ' ')" = "64" ]; chk $? 0 "the recovery key is 64 bytes"
+$CLI decrypt r.enc -o r.out --keyfile rec.key >/dev/null 2>&1; chk $? 0 "the recovery key opens the file"
+cmp -s r.out orig.txt; chk $? 0 "and gives back the original"
+$CLI decrypt r.enc -o r.out2 --password-env PW1 >/dev/null 2>&1; chk $? 0 "the password still works"
+$CLI recoverykey r.enc rec.key --password-env PW1 >/dev/null 2>&1; chk $? 1 "an existing key file is never replaced"
+$CLI recoverykey r.enc rec2.key --password-env PW2 >/dev/null 2>&1; chk $? 1 "a wrong password fails"
+[ ! -e rec2.key ]; chk $? 0 "and leaves no key file behind"
+$CLI recoverykey r.enc >/dev/null 2>&1; chk $? 2 "recoverykey with a missing argument is a usage error"
+
 echo; echo "RESULT: $P passed, $F failed"
 rm -rf "$T"
 [ "$F" -eq 0 ]

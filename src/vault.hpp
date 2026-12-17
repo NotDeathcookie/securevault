@@ -54,6 +54,13 @@ struct VaultJob {
     std::string        output_path;        // where output landed, if any
     JobKind            kind = JobKind::None;
 
+    // Cancelling: the window sets `cancel`; the engine checks it between chunks and stops, removing
+    // any half-written output. A job that is one stage of a bigger one points at its `parent`, so
+    // cancelling the parent cancels the stage too.
+    std::atomic<bool>  cancel{false};
+    const VaultJob*    parent = nullptr;
+    bool Cancelled() const { return cancel.load() || (parent && parent->Cancelled()); }
+
     // Overwrites the stored result text (it may hold decrypted text) and forgets it.
     // WipeResult takes the lock itself. A caller that already holds result_mutex must use
     // WipeResultLocked instead, because locking the same mutex twice crashes or hangs.
@@ -126,6 +133,17 @@ struct OpResult {
 // Changing who can unlock a v3 file. Only the 370-byte header is rewritten, so this is
 // instant for any file size and the encrypted data is never touched. Each call proves the
 // new key works before it removes the old one. v1 and v2 files must be re-encrypted first.
+// Restores a folder archive (the plaintext form, as found inside a .enc folder file) into out_folder.
+// Every length is checked against the real size of the archive, and links are never followed. This is
+// also the entry point the fuzz tests use, because it parses untrusted bytes.
+void RestoreArchiveFile(const fs::path& archive, const fs::path& out_folder, VaultJob& job);
+
+// Several files in one go, each handled on its own (own output, own result). Outputs that already
+// exist are never overwritten. A problem with one file does not stop the others.
+struct BatchItem { fs::path in, out; };
+void ProcessBatch(const std::vector<uint8_t>& secret, const std::vector<BatchItem>& items, bool encrypt,
+                  bool destroyOriginal, int shredPasses, VaultJob& job);
+
 OpResult ChangeSecret(const std::vector<uint8_t>& old_secret, const std::vector<uint8_t>& new_secret,
                       const fs::path& file);
 // Adds a second password/key file (a v3 file has 4 slots).

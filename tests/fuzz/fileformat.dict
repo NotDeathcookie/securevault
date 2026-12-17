@@ -1,0 +1,7 @@
+magic="SVLT"
+v3="SVLT\x03"
+v2="SVLT\x02"
+text="SVTX"
+zero4="\x00\x00\x00\x00"
+final="\x80\x00\x00\x00"
+big="\xff\xff\xff\xff"

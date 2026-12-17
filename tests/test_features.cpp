@@ -1,6 +1,7 @@
 // Tests for the 2.1 features: password strength estimate, update check logic (no network used),
 // the new settings fields, and "encrypt, then destroy the original".
 // Build with -DSECUREVAULT_BUILD_TESTS=ON, run the feature_tests binary. Exits non-zero on failure.
+#include "generator.hpp"
 #include "settings.hpp"
 #include "strength.hpp"
 #include "updatecheck.hpp"
@@ -36,6 +37,7 @@ static void WriteAll(const fs::path& p, const Bytes& b) {
     std::ofstream f(p, std::ios::binary);
     f.write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
 }
+static Bytes Str(const std::string& t) { return Bytes(t.begin(), t.end()); }
 static Bytes RandomData(size_t n, unsigned seed) {
     std::mt19937 rng(seed);
     Bytes b(n);
@@ -255,6 +257,208 @@ static void TestWipeResult() {
     CHECK(j.result_text.empty(), "WipeResult clears the text");
 }
 
+// ------------------------------------------------------------------ cancel
+
+static void TestCancel() {
+    fs::path f = g_dir / "cancel.bin", out = g_dir / "cancel.svlt";
+    WriteAll(f, RandomData(300000, 11));
+    fs::remove(out);
+
+    VaultJob j1;
+    j1.cancel = true;  // pressed before anything started
+    EncryptFile(kSecret, f, out, j1);
+    std::string t1; { std::lock_guard<std::mutex> lk(j1.result_mutex); t1 = j1.result_text; }
+    CHECK(!j1.ok.load() && j1.done.load(), "a cancelled encryption fails cleanly");
+    CHECK(t1.find("Cancelled") != std::string::npos, "...and says it was cancelled");
+    CHECK(!fs::exists(out), "...leaving no output file");
+    size_t parts = 0;
+    for (auto& e : fs::directory_iterator(g_dir)) if (e.path().extension() == ".part") parts++;
+    CHECK(parts == 0, "...and no half-written .part file");
+
+    // A real encrypted file, then a cancelled decrypt and a cancelled verify.
+    { VaultJob j; EncryptFile(kSecret, f, out, j); CHECK(j.ok.load(), "setup: encrypt"); }
+    VaultJob j2; j2.cancel = true;
+    DecryptFile(kSecret, out, g_dir / "cancel.dec", j2);
+    CHECK(!j2.ok.load() && !fs::exists(g_dir / "cancel.dec"), "a cancelled decryption leaves nothing");
+    VaultJob j3; j3.cancel = true;
+    VerifyFile(kSecret, out, j3);
+    CHECK(!j3.ok.load(), "a cancelled verify does not report success");
+    VaultJob j4; j4.cancel = true;
+    HashFile(f, HashAlgo::SHA256, j4);
+    CHECK(!j4.ok.load(), "a cancelled hash does not report success");
+
+    // A stage inherits the cancel of its parent.
+    VaultJob parent, child;
+    child.parent = &parent;
+    CHECK(!child.Cancelled(), "a stage is not cancelled by itself");
+    parent.cancel = true;
+    CHECK(child.Cancelled(), "cancelling the parent cancels the stage");
+
+    // Folder encryption honours it and leaves no temporary plaintext behind.
+    fs::path folder = g_dir / "cancel_folder";
+    fs::create_directories(folder);
+    WriteAll(folder / "a.bin", RandomData(5000, 3));
+    VaultJob j5; j5.cancel = true;
+    fs::remove(g_dir / "cancel_folder.svlt");
+    EncryptFolder(kSecret, folder, g_dir / "cancel_folder.svlt", j5);
+    CHECK(!j5.ok.load() && !fs::exists(g_dir / "cancel_folder.svlt"), "a cancelled folder encryption leaves no output");
+
+    // Encrypt-then-destroy cancelled in its first stage keeps the original.
+    fs::path keep = g_dir / "cancel_keep.txt";
+    WriteAll(keep, RandomData(2000, 5));
+    VaultJob j6; j6.cancel = true;
+    EncryptAndShredOriginal(kSecret, keep, g_dir / "cancel_keep.svlt", 1, j6);
+    CHECK(!j6.ok.load() && fs::exists(keep) && ReadAll(keep) == RandomData(2000, 5),
+          "cancelling encrypt-and-destroy keeps the original untouched");
+
+    // Cancel while it runs: either it was fast enough to finish, or it stops and cleans up.
+    fs::path big = g_dir / "cancel_big.bin", bigout = g_dir / "cancel_big.svlt";
+    { std::ofstream bf(big, std::ios::binary); Bytes blk(1 << 20, 7); for (int i = 0; i < 40; i++) bf.write((const char*)blk.data(), (std::streamsize)blk.size()); }
+    VaultJob j7;
+    std::thread canceller([&]() {
+        for (int i = 0; i < 20000 && !j7.done.load(); i++) {
+            if (j7.progress.load() > 0.05f) { j7.cancel = true; break; }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+    EncryptFile(kSecret, big, bigout, j7);
+    canceller.join();
+    if (!j7.ok.load()) CHECK(!fs::exists(bigout), "a cancel in the middle leaves no output file");
+    else CHECK(fs::exists(bigout), "(finished before the cancel landed: output exists)");
+    fs::remove(big); fs::remove(bigout);
+}
+
+// ------------------------------------------------------------------- batch
+
+static std::string ResultOf(VaultJob& j) { std::lock_guard<std::mutex> lk(j.result_mutex); return j.result_text; }
+
+static void TestBatch() {
+    fs::path d = g_dir / "batch";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    std::vector<BatchItem> enc;
+    for (int i = 0; i < 3; i++) {
+        fs::path f = d / ("f" + std::to_string(i) + ".txt");
+        WriteAll(f, RandomData(1000 + 5000 * i, 100 + i));
+        enc.push_back({f, d / ("f" + std::to_string(i) + ".txt.svlt")});
+    }
+    VaultJob j1;
+    ProcessBatch(kSecret, enc, true, false, 1, j1);
+    CHECK(j1.ok.load() && j1.done.load(), "a batch of three encrypts");
+    CHECK(ResultOf(j1) == "3 files encrypted.", "...with a clear summary");
+    for (auto& it : enc) CHECK(fs::exists(it.out) && fs::exists(it.in), "each output exists and each original is kept");
+
+    // Decrypt them all to other names.
+    std::vector<BatchItem> dec;
+    for (int i = 0; i < 3; i++) dec.push_back({enc[i].out, d / ("back" + std::to_string(i) + ".txt")});
+    VaultJob j2;
+    ProcessBatch(kSecret, dec, false, false, 1, j2);
+    CHECK(j2.ok.load() && ResultOf(j2) == "3 files decrypted.", "the batch decrypts");
+    for (int i = 0; i < 3; i++) CHECK(ReadAll(dec[i].out) == RandomData(1000 + 5000 * i, 100 + i), "round trip is exact");
+
+    // One output already exists, one input is missing, one is a folder: the rest still work.
+    fs::path g = d / "second";
+    fs::create_directories(g);
+    std::vector<BatchItem> mixed;
+    WriteAll(g / "ok1.txt", RandomData(100, 1)); mixed.push_back({g / "ok1.txt", g / "ok1.txt.svlt"});
+    WriteAll(g / "clash.txt", RandomData(100, 2)); WriteAll(g / "clash.txt.svlt", Str("precious"));
+    mixed.push_back({g / "clash.txt", g / "clash.txt.svlt"});
+    mixed.push_back({g / "missing.txt", g / "missing.txt.svlt"});
+    fs::create_directories(g / "adir"); mixed.push_back({g / "adir", g / "adir.svlt"});
+    WriteAll(g / "ok2.txt", RandomData(100, 3)); mixed.push_back({g / "ok2.txt", g / "ok2.txt.svlt"});
+    VaultJob j3;
+    ProcessBatch(kSecret, mixed, true, false, 1, j3);
+    std::string t3 = ResultOf(j3);
+    CHECK(!j3.ok.load() && j3.done.load(), "a batch with problems reports failure");
+    CHECK(t3.find("2 of 5 files encrypted.") != std::string::npos, "...says how many worked");
+    CHECK(t3.find("clash.txt") != std::string::npos && t3.find("already exists") != std::string::npos, "...names the file whose output already exists");
+    CHECK(ReadAll(g / "clash.txt.svlt") == Str("precious"), "an existing output was never overwritten");
+    CHECK(fs::exists(g / "ok1.txt.svlt") && fs::exists(g / "ok2.txt.svlt"), "the good files were still encrypted");
+    CHECK(!fs::exists(g / "missing.txt.svlt") && !fs::exists(g / "adir.svlt"), "no output for missing or folder inputs");
+
+    // Wrong password: every file fails and no output or temporary file remains.
+    std::vector<BatchItem> wrong;
+    for (int i = 0; i < 2; i++) wrong.push_back({enc[i].out, d / ("wrong" + std::to_string(i))});
+    VaultJob j4;
+    ProcessBatch(Str("not the password"), wrong, false, false, 1, j4);
+    CHECK(!j4.ok.load() && !fs::exists(wrong[0].out) && !fs::exists(wrong[1].out), "a wrong password fails every file and leaves no output");
+    size_t parts = 0;
+    for (auto& e : fs::recursive_directory_iterator(d)) if (e.path().extension() == ".part") parts++;
+    CHECK(parts == 0, "no .part files are left behind");
+
+    // Encrypt and destroy: only files that worked lose their original.
+    fs::path e2 = d / "destroy";
+    fs::create_directories(e2);
+    WriteAll(e2 / "a.txt", Str("aaa")); WriteAll(e2 / "b.txt", Str("bbb")); WriteAll(e2 / "b.txt.svlt", Str("in the way"));
+    std::vector<BatchItem> des{{e2 / "a.txt", e2 / "a.txt.svlt"}, {e2 / "b.txt", e2 / "b.txt.svlt"}};
+    VaultJob j5;
+    ProcessBatch(kSecret, des, true, true, 1, j5);
+    CHECK(!fs::exists(e2 / "a.txt") && fs::exists(e2 / "a.txt.svlt"), "the original is destroyed after a successful encrypt");
+    CHECK(fs::exists(e2 / "b.txt") && ReadAll(e2 / "b.txt") == Str("bbb"), "the original is kept when its file was skipped");
+
+    // Empty list, empty secret, cancelled.
+    VaultJob j6; ProcessBatch(kSecret, {}, true, false, 1, j6);
+    CHECK(!j6.ok.load() && j6.done.load(), "an empty selection fails cleanly");
+    std::vector<BatchItem> one{{d / "f0.txt", d / "emptysecret.svlt"}};
+    VaultJob j7; ProcessBatch(Bytes{}, one, true, false, 1, j7);
+    CHECK(!j7.ok.load() && !fs::exists(d / "emptysecret.svlt"), "an empty password is refused in a batch too");
+    std::vector<BatchItem> cx{{d / "f0.txt", d / "cx.svlt"}, {d / "f1.txt", d / "cx1.svlt"}};
+    VaultJob j8; j8.cancel = true;
+    ProcessBatch(kSecret, cx, true, false, 1, j8);
+    CHECK(!j8.ok.load() && ResultOf(j8).find("Cancelled") != std::string::npos && !fs::exists(d / "cx.svlt"),
+          "a cancelled batch starts nothing");
+}
+
+// ------------------------------------------------------------ recovery key
+
+static void TestRecoveryKey() {
+    fs::path d = g_dir / "recov";
+    fs::remove_all(d);
+    fs::create_directories(d / "usb");
+    fs::path f = d / "doc.txt", enc = d / "doc.txt.svlt";
+    WriteAll(f, Str("recoverable"));
+    { VaultJob j; EncryptFile(kSecret, f, enc, j); CHECK(j.ok.load(), "setup: encrypt"); }
+
+    fs::path key = d / "usb" / "doc.recovery.key";
+    vault::OpResult r = generator::CreateRecoveryKey(kSecret, enc, key);
+    CHECK(r.ok, "a recovery key is created");
+    CHECK(fs::exists(key) && fs::file_size(key) == 64, "...as a 64-byte key file");
+    Bytes keyBytes = ReadAll(key);
+    VaultJob j1; VerifyFile(keyBytes, enc, j1);
+    CHECK(j1.ok.load(), "the recovery key opens the file");
+    VaultJob j2; VerifyFile(kSecret, enc, j2);
+    CHECK(j2.ok.load(), "the original password still works");
+    VaultJob j3; DecryptFile(keyBytes, enc, d / "restored.txt", j3);
+    CHECK(j3.ok.load() && ReadAll(d / "restored.txt") == Str("recoverable"), "and decrypts the data with the recovery key alone");
+    CHECK(r.message.find("USB") != std::string::npos, "the message tells the person where to keep it");
+
+    // Never replaces an existing file.
+    WriteAll(d / "taken.key", Str("do not replace"));
+    vault::OpResult r2 = generator::CreateRecoveryKey(kSecret, enc, d / "taken.key");
+    CHECK(!r2.ok && ReadAll(d / "taken.key") == Str("do not replace"), "an existing file is never replaced");
+
+    // Wrong current password: fails and leaves no stray key file.
+    fs::path k3 = d / "usb" / "wrongpw.key";
+    vault::OpResult r3 = generator::CreateRecoveryKey(Str("nope nope"), enc, k3);
+    CHECK(!r3.ok && !fs::exists(k3), "a wrong password fails and removes the key file it made");
+
+    // Fill the remaining slots, then a fifth key is refused without leaving a file.
+    CHECK(vault::AddKeySlot(kSecret, Str("third key"), enc).ok, "setup: third key");
+    CHECK(vault::AddKeySlot(kSecret, Str("fourth key"), enc).ok, "setup: fourth key");
+    fs::path k4 = d / "usb" / "full.key";
+    vault::OpResult r4 = generator::CreateRecoveryKey(kSecret, enc, k4);
+    CHECK(!r4.ok && !fs::exists(k4), "no recovery key when all four slots are used, and no stray file");
+    CHECK(fs::exists(enc), "the encrypted file is unharmed");
+    VaultJob j4; VerifyFile(keyBytes, enc, j4);
+    CHECK(j4.ok.load(), "and the recovery key still opens it");
+
+    // Same folder as the file: allowed but warned.
+    fs::path enc2 = d / "two.svlt";
+    { VaultJob j; EncryptFile(kSecret, f, enc2, j); }
+    vault::OpResult r5 = generator::CreateRecoveryKey(kSecret, enc2, d / "two.key");
+    CHECK(r5.ok && r5.message.find("same folder") != std::string::npos, "a key saved next to the file comes with a warning");
+}
+
 int main() {
     SetDefaultKdfParams(Argon2Params{1024, 1, 1});
     std::random_device rd;
@@ -267,6 +471,9 @@ int main() {
     TestSettingsFields();
     TestShredOriginal();
     TestWipeResult();
+    TestCancel();
+    TestBatch();
+    TestRecoveryKey();
 
     std::error_code ec;
     fs::remove_all(g_dir, ec);

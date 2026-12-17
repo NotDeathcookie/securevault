@@ -152,4 +152,33 @@ if (SECUREVAULT_BUILD_TESTS)
             target_link_libraries(${t} PRIVATE OpenSSL::Crypto dl)
         endif()
     endforeach()
+
+    # Fuzz harnesses (tests/fuzz). Each one feeds mutated bytes to a parser that reads untrusted input.
+    #  - fuzz_<name>_smoke: built with a small mutation loop (fuzz_driver.cpp), runs anywhere; CI runs
+    #    it under the sanitizers on every build.
+    #  - fuzz_<name>: real coverage-guided fuzzing with libFuzzer. Needs Clang and -DSECUREVAULT_BUILD_FUZZ=ON.
+    if (NOT WIN32)
+        option(SECUREVAULT_BUILD_FUZZ "Build the libFuzzer targets (Clang only)" OFF)
+        foreach(h fileformat archive text misc)
+            set(FUZZ_SRC src/vault.cpp src/kdf_argon2.cpp src/generator.cpp ${VAULT_CRYPTO_SRC})
+            if (h STREQUAL "misc")
+                list(APPEND FUZZ_SRC src/updatecheck.cpp)
+            endif()
+
+            add_executable(fuzz_${h}_smoke tests/fuzz/fuzz_${h}.cpp tests/fuzz/fuzz_driver.cpp ${FUZZ_SRC})
+            target_include_directories(fuzz_${h}_smoke PRIVATE src tests/fuzz)
+            target_link_libraries(fuzz_${h}_smoke PRIVATE Threads::Threads argon2ref OpenSSL::Crypto dl)
+
+            if (SECUREVAULT_BUILD_FUZZ)
+                if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                    message(FATAL_ERROR "SECUREVAULT_BUILD_FUZZ needs Clang (libFuzzer). Use CC=clang CXX=clang++.")
+                endif()
+                add_executable(fuzz_${h} tests/fuzz/fuzz_${h}.cpp ${FUZZ_SRC})
+                target_include_directories(fuzz_${h} PRIVATE src tests/fuzz)
+                target_compile_options(fuzz_${h} PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -g)
+                target_link_options(fuzz_${h} PRIVATE -fsanitize=fuzzer,address,undefined)
+                target_link_libraries(fuzz_${h} PRIVATE Threads::Threads argon2ref OpenSSL::Crypto dl)
+            endif()
+        endforeach()
+    endif()
 endif()

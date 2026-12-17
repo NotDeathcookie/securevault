@@ -1,0 +1,7 @@
+tag="\"tag_name\":\""
+tagspace="\"tag_name\" : \""
+v="v2.1.1"
+eq="check_updates="
+skip="skip_version="
+passes="shred_passes="
+repo="NotDeathcookie/securevault"

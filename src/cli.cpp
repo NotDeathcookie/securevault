@@ -6,6 +6,7 @@
 //   securevault-cli passwd  <file>        [auth] [new-auth]
 //   securevault-cli addkey  <file>        [auth] [new-auth]   (let a second password or key file open it)
 //   securevault-cli rmkey   <file>        [auth]              (remove the key that [auth] unlocks)
+//   securevault-cli recoverykey <file> <new-key-file> [auth]   (make a recovery key file and add it)
 //   securevault-cli inspect <file>
 //   securevault-cli hash    <file> [--algo sha256|sha512|sha384|sha1|md5]
 //   securevault-cli shred   <file|folder> [--passes N] [--yes]
@@ -78,6 +79,7 @@ int Usage(const char* why = nullptr) {
         "  securevault-cli passwd  <file>        [auth] [new-auth]   (change the password or key file)\n"
         "  securevault-cli addkey  <file>        [auth] [new-auth]   (a second password or key file; up to 4)\n"
         "  securevault-cli rmkey   <file>        [auth]              (remove the key [auth] unlocks)\n"
+        "  securevault-cli recoverykey <file> <new-key-file> [auth]   (make a recovery key file and add it)\n"
         "  securevault-cli inspect <file>\n"
         "  securevault-cli hash    <file> [--algo sha256|sha512|sha384|sha1|md5]\n"
         "  securevault-cli shred   <file|folder> [--passes N] [--yes]\n"
@@ -400,6 +402,19 @@ int CmdRemoveKey(const Options& o) {
     return 0;
 }
 
+int CmdRecoveryKey(const Options& o) {
+    if (o.positional.size() != 2) return Usage("recoverykey needs the encrypted file and a name for the new key file.");
+    std::string in = pathutil::CleanPath(o.positional[0]);
+    std::string keyOut = pathutil::CleanPath(o.positional[1]);
+    std::string err;
+    Bytes existing;
+    if (!GetSecret(o, false, existing, err, "Current password")) return Fail(err);
+    vault::OpResult r = generator::CreateRecoveryKey(existing, pathutil::ToPath(in), pathutil::ToPath(keyOut));
+    if (!r.ok) return Fail(r.message);
+    std::printf("%s\n", r.message.c_str());
+    return 0;
+}
+
 int CmdVerify(const Options& o) {
     if (o.positional.size() != 1) return Usage("verify needs exactly one file.");
     std::string in = pathutil::CleanPath(o.positional[0]);
@@ -546,6 +561,7 @@ int RealMain(const std::vector<std::string>& args) {
     if (o.command == "passwd")  return CmdPasswd(o);
     if (o.command == "addkey")  return CmdAddKey(o);
     if (o.command == "rmkey")   return CmdRemoveKey(o);
+    if (o.command == "recoverykey") return CmdRecoveryKey(o);
     if (o.command == "inspect") return CmdInspect(o);
     if (o.command == "hash")    return CmdHash(o);
     if (o.command == "shred")   return CmdShred(o);

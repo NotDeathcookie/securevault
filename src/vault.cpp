@@ -56,6 +56,15 @@ static bool IsLinkLike(const fs::path& p) {
     return false;
 }
 
+// Thrown from inside a loop when the person pressed Cancel.
+struct CancelledError : std::runtime_error {
+    CancelledError() : std::runtime_error("Cancelled. Nothing was changed.") {}
+};
+static void ThrowIfCancelled(const VaultJob& j) { if (j.Cancelled()) throw CancelledError(); }
+static std::string FailText(const char* prefix, const std::exception& e) {
+    return dynamic_cast<const CancelledError*>(&e) ? std::string(e.what()) : std::string(prefix) + e.what();
+}
+
 static std::string RandomHex(size_t nbytes) {
     static const char* d = "0123456789abcdef";
     auto r = RandomBytes(nbytes);
@@ -457,6 +466,7 @@ void EncryptFile(const std::vector<uint8_t>& secret, const fs::path& in, const f
         uint64_t counter = 0, processed = 0;
         bool final_chunk = false;
         while (!final_chunk) {
+            ThrowIfCancelled(job);
             fin.read(reinterpret_cast<char*>(chunk.data()), (std::streamsize)kChunkSize);
             size_t got = (size_t)fin.gcount();
             if (fin.bad()) throw std::runtime_error("Read error on input file.");
@@ -491,7 +501,7 @@ void EncryptFile(const std::vector<uint8_t>& secret, const fs::path& in, const f
         fout.close();
         std::error_code rm_ec;
         fs::remove(tmp, rm_ec);
-        job.SetResult(false, std::string("Encryption failed: ") + e.what());
+        job.SetResult(false, FailText("Encryption failed: ", e));
     }
 }
 
@@ -508,6 +518,7 @@ static void DecryptChunks(const std::array<uint8_t, kKeyLen>& key, const uint8_t
     uint64_t counter = 0, processed = start_pos;
     bool saw_final = false;
     while (true) {
+        ThrowIfCancelled(job);
         uint8_t word[4];
         fin.read(reinterpret_cast<char*>(word), 4);
         std::streamsize got = fin.gcount();
@@ -909,6 +920,7 @@ void EncryptFolder(const std::vector<uint8_t>& secret, const fs::path& folder,
             size_t n = files.size(), i = 0;
             std::vector<char> buf(kChunkSize);
             for (auto& fp : files) {
+                ThrowIfCancelled(job);
                 std::string rel = fs::relative(fp, abs_folder).generic_string();
                 if (rel.empty() || rel.size() > 65535)
                     throw std::runtime_error("A file name in the folder is too long to store.");
@@ -924,6 +936,7 @@ void EncryptFolder(const std::vector<uint8_t>& secret, const fs::path& folder,
                 if (!fin) throw std::runtime_error("Could not open " + rel);
                 uint64_t remaining = fsize;
                 while (remaining > 0) {
+                    ThrowIfCancelled(job);
                     std::streamsize to_read = (std::streamsize)std::min<uint64_t>(remaining, kChunkSize);
                     if (!ReadExact(fin, buf.data(), (uint64_t)to_read))
                         throw std::runtime_error(rel + " changed while it was being read. Try again.");
@@ -941,6 +954,7 @@ void EncryptFolder(const std::vector<uint8_t>& secret, const fs::path& folder,
 
         // Encrypt the archive; remaining 70% of progress comes from EncryptFile.
         VaultJob sub;
+        sub.parent = &job;
         EncryptFile(secret, temp.path(), out, sub);
         job.progress = 0.3f + 0.7f * sub.progress.load();
         temp.Cleanup();
@@ -952,30 +966,17 @@ void EncryptFolder(const std::vector<uint8_t>& secret, const fs::path& folder,
             job.SetResult(false, sub.result_text);
         }
     } catch (const std::exception& e) {
-        job.SetResult(false, std::string("Folder encryption failed: ") + e.what());
+        job.SetResult(false, FailText("Folder encryption failed: ", e));
     }
 }
 
-void DecryptFolder(const std::vector<uint8_t>& secret, const fs::path& archive,
-                    const fs::path& out_folder, VaultJob& job) {
+void RestoreArchiveFile(const fs::path& archive, const fs::path& out_folder, VaultJob& job) {
     try {
-        TempFile temp;
-        if (!temp.Reserve(fs::temp_directory_path(), "securevault_restore_", ".bin", true))
-            throw std::runtime_error("Could not create a temporary file.");
-
-        VaultJob sub;
-        DecryptFile(secret, archive, temp.path(), sub);
-        job.progress = 0.6f * sub.progress.load();
-        if (!sub.ok) {
-            job.SetResult(false, sub.result_text);
-            return;
-        }
-
         fs::create_directories(out_folder);
         std::error_code sec;
-        const uint64_t archive_size = fs::file_size(temp.path(), sec);
+        const uint64_t archive_size = fs::file_size(archive, sec);
         if (sec) throw std::runtime_error("Could not reopen decrypted archive.");
-        std::ifstream fin(temp.path(), std::ios::binary);
+        std::ifstream fin(archive, std::ios::binary);
         if (!fin) throw std::runtime_error("Could not reopen decrypted archive.");
 
         const char* kCorrupt = "The archive is damaged or was not made by this program.";
@@ -1025,6 +1026,7 @@ void DecryptFolder(const std::vector<uint8_t>& secret, const fs::path& archive,
                     throw std::runtime_error("Refusing to overwrite " + rel + ": it is a link or not a regular file.");
             }
 
+            ThrowIfCancelled(job);
             std::ofstream fout(dest, std::ios::binary);
             if (!fout) throw std::runtime_error("Could not create " + rel);
             uint64_t remaining = fsize;
@@ -1044,9 +1046,33 @@ void DecryptFolder(const std::vector<uint8_t>& secret, const fs::path& archive,
         if (pos != archive_size) throw std::runtime_error(kCorrupt);  // nothing may follow the terminator
 
         fin.close();
-        temp.Cleanup();
         job.progress = 1.0f;
         job.SetResult(true, "Folder restored successfully.", out_folder.string());
+    } catch (const CancelledError&) {
+        job.SetResult(false, "Cancelled. Files already restored were left in the destination folder.");
+    } catch (const std::exception& e) {
+        job.SetResult(false, std::string("Folder decryption failed: ") + e.what());
+    }
+}
+
+void DecryptFolder(const std::vector<uint8_t>& secret, const fs::path& archive,
+                    const fs::path& out_folder, VaultJob& job) {
+    try {
+        TempFile temp;
+        if (!temp.Reserve(fs::temp_directory_path(), "securevault_restore_", ".bin", true))
+            throw std::runtime_error("Could not create a temporary file.");
+
+        VaultJob sub;
+        sub.parent = &job;
+        DecryptFile(secret, archive, temp.path(), sub);
+        job.progress = 0.6f * sub.progress.load();
+        if (!sub.ok) {
+            std::string why; { std::lock_guard<std::mutex> lk(sub.result_mutex); why = sub.result_text; }
+            job.SetResult(false, why);
+            return;
+        }
+        RestoreArchiveFile(temp.path(), out_folder, job);  // sets the final result
+        temp.Cleanup();
     } catch (const std::exception& e) {
         job.SetResult(false, std::string("Folder decryption failed: ") + e.what());
     }
@@ -1198,7 +1224,7 @@ void VerifyFile(const std::vector<uint8_t>& secret, const fs::path& path, VaultJ
         job.SetResult(true, "Verified: every chunk authenticates" + note + ". The file holds " +
                                 std::to_string(bytes) + " bytes of data.");
     } catch (const std::exception& e) {
-        job.SetResult(false, std::string("Verification failed: ") + e.what());
+        job.SetResult(false, FailText("Verification failed: ", e));
     }
 }
 
@@ -1217,6 +1243,7 @@ std::string HashFile(const fs::path& path, HashAlgo algo, VaultJob& job) {
         std::vector<char> buf(kChunkSize);
         uint64_t processed = 0;
         while (fin) {
+            ThrowIfCancelled(job);
             fin.read(buf.data(), kChunkSize);
             std::streamsize got = fin.gcount();
             if (got <= 0) break;
@@ -1229,7 +1256,7 @@ std::string HashFile(const fs::path& path, HashAlgo algo, VaultJob& job) {
         job.SetResult(true, hex);
         return hex;
     } catch (const std::exception& e) {
-        job.SetResult(false, std::string("Hashing failed: ") + e.what());
+        job.SetResult(false, FailText("Hashing failed: ", e));
         return "";
     }
 }
@@ -1253,6 +1280,7 @@ void ShredFile(const fs::path& path, int passes, VaultJob& job) {
     if (!f) throw std::runtime_error("Could not open file for shredding: " + path.string());
 
     for (int pass = 0; pass < passes; pass++) {
+        ThrowIfCancelled(job);  // between passes only: a half-overwritten file is no use to anyone
         f.seekp(0);
         uint64_t written = 0;
         while (written < size) {
@@ -1296,6 +1324,7 @@ void ShredPath(const fs::path& path, int passes, VaultJob& job) {
 
             size_t n = files.size();
             for (size_t i = 0; i < n; i++) {
+                ThrowIfCancelled(job);
                 VaultJob sub;
                 ShredFile(files[i], passes, sub);
                 job.progress = n > 0 ? (float)i / (float)n : 1.0f;
@@ -1319,7 +1348,7 @@ void ShredPath(const fs::path& path, int passes, VaultJob& job) {
                     " removed without touching what they pointed to.";
         job.SetResult(true, done);
     } catch (const std::exception& e) {
-        job.SetResult(false, std::string("Shred failed: ") + e.what());
+        job.SetResult(false, FailText("Shred failed: ", e));
     }
 }
 
@@ -1328,8 +1357,9 @@ namespace {
 // Runs one stage of a multi-stage job on a private VaultJob, copying its progress into the
 // parent job's progress range [lo, hi] while it runs. Returns the stage's success and message.
 template <class Fn>
-bool RunStage(VaultJob& parent, float lo, float hi, std::string& message, Fn fn) {
+bool RunStage(VaultJob& parent, float lo, float hi, std::string& message, Fn fn, bool cancellable = true) {
     VaultJob sub;
+    if (cancellable) sub.parent = &parent;
     std::atomic<bool> stop{false};
     std::thread forward([&]() {
         while (!stop.load()) {
@@ -1387,13 +1417,56 @@ void EncryptAndShredOriginal(const std::vector<uint8_t>& secret, const fs::path&
         return;
     }
 
-    ok = RunStage(job, 0.75f, 1.00f, msg, [&](VaultJob& j) { ShredPath(in, passes, j); });
+    // Once the new file is checked there is no going back, so this last stage is not cancellable.
+    ok = RunStage(job, 0.75f, 1.00f, msg, [&](VaultJob& j) { ShredPath(in, passes, j); }, false);
     if (!ok) {
         job.SetResult(false, "Encrypted and checked, but the original could not be destroyed: " + msg, out.string());
         return;
     }
     job.SetResult(true, "Encrypted, checked, and permanently destroyed the original (" +
                             std::to_string(passes) + (passes == 1 ? " pass)." : " passes)."), out.string());
+}
+
+void ProcessBatch(const std::vector<uint8_t>& secret, const std::vector<BatchItem>& items, bool encrypt,
+                  bool destroyOriginal, int shredPasses, VaultJob& job) {
+    if (items.empty()) { job.SetResult(false, "No files were selected."); return; }
+    const size_t n = items.size();
+    size_t succeeded = 0;
+    bool cancelled = false;
+    std::vector<std::string> problems;
+    for (size_t i = 0; i < n; i++) {
+        if (job.Cancelled()) { cancelled = true; break; }
+        const BatchItem& it = items[i];
+        const std::string name = it.in.filename().string();
+        std::error_code ec;
+        if (fs::symlink_status(it.out, ec).type() != fs::file_type::not_found) {
+            problems.push_back(name + ": " + it.out.filename().string() + " already exists, so it was skipped");
+            continue;
+        }
+        if (IsLinkLike(it.in) || fs::symlink_status(it.in, ec).type() != fs::file_type::regular) {
+            problems.push_back(name + ": not a regular file, so it was skipped");
+            continue;
+        }
+        std::string msg;
+        bool good = RunStage(job, (float)i / (float)n, (float)(i + 1) / (float)n, msg, [&](VaultJob& j) {
+            if (!encrypt)             DecryptFile(secret, it.in, it.out, j);
+            else if (destroyOriginal) EncryptAndShredOriginal(secret, it.in, it.out, shredPasses, j);
+            else                      EncryptFile(secret, it.in, it.out, j);
+        });
+        if (good) succeeded++;
+        else problems.push_back(name + ": " + msg);
+    }
+    const std::string verb = encrypt ? "encrypted" : "decrypted";
+    std::string text;
+    if (problems.empty() && !cancelled)
+        text = std::to_string(succeeded) + (succeeded == 1 ? " file " : " files ") + verb + ".";
+    else
+        text = std::to_string(succeeded) + " of " + std::to_string(n) + " files " + verb + "." +
+               (cancelled ? " Cancelled." : "");
+    for (size_t k = 0; k < problems.size() && k < 10; k++) text += "\n" + problems[k];
+    if (problems.size() > 10) text += "\n...and " + std::to_string(problems.size() - 10) + " more.";
+    job.progress = 1.0f;
+    job.SetResult(problems.empty() && !cancelled, text);
 }
 
 }  // namespace vault

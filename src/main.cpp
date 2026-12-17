@@ -107,6 +107,7 @@ struct AppState {
 
     // Manage tab: change password, right-click menu
     char chgFile[1024] = "";
+    char recDir[1024] = "";        // folder where a new recovery key file is saved
     char chgOldPw[256] = "";
     char chgOldKey[1024] = "";
     bool chgOldUseKey = false;
@@ -114,7 +115,7 @@ struct AppState {
     char chgNew2[256] = "";
     char chgNewKey[1024] = "";
     bool chgNewUseKey = false;
-    int manageMode = 0;  // 0 = change password, 1 = add a key, 2 = remove a key
+    int manageMode = 0;  // 0 = change password, 1 = add a key, 2 = remove a key, 3 = recovery key
     std::string manageStatus;
     bool manageOk = true;
     std::string shellStatus;
@@ -158,8 +159,8 @@ struct AppState {
     Target jobTarget = Target::Home;
 
     // A file or folder dropped on the window (filled by a GLFW callback, handled each frame).
-    std::string pendingDrop;
-    int pendingDropCount = 0;
+    std::vector<std::string> pendingDrops;  // everything dropped on the window, handled between frames
+    std::vector<std::string> batchPaths;    // several files chosen at once (Home, File mode)
 
     // Job + stats
     vault::VaultJob job;
@@ -231,6 +232,7 @@ void StartOperation(AppState& app) {
     if (JobBusy(app)) return;
     app.job.running = true;
     app.job.done = false;
+    app.job.cancel = false;
     app.job.progress = 0.0f;
     app.jobConsumed = false;
     app.jobTarget = Target::Home;
@@ -262,6 +264,17 @@ void StartOperation(AppState& app) {
                 } catch (const std::exception& e) {
                     app.job.SetResult(false, e.what());
                 }
+            });
+        } else if (mode == Mode::File && app.batchPaths.size() > 1) {
+            std::vector<vault::BatchItem> items;
+            for (const std::string& b : app.batchPaths) {
+                std::string in = pathutil::CleanPath(b);
+                items.push_back({pathutil::ToPath(in), pathutil::ToPath(pathutil::FileOutputPath(in, enc))});
+            }
+            const bool destroy = enc && app.deleteOriginal;
+            const int passes = app.shredPasses;
+            app.worker = std::thread([&app, secret, items, enc, destroy, passes]() {
+                vault::ProcessBatch(secret, items, enc, destroy, passes, app.job);
             });
         } else if (mode == Mode::File) {
             std::string inPath = pathutil::CleanPath(app.path);
@@ -297,6 +310,7 @@ void StartHash(AppState& app) {
     if (JobBusy(app)) return;
     app.job.running = true;
     app.job.done = false;
+    app.job.cancel = false;
     app.job.progress = 0.0f;
     app.jobConsumed = false;
     app.jobTarget = Target::Hash;
@@ -315,6 +329,7 @@ void StartShred(AppState& app) {
     if (JobBusy(app) || !app.shredConfirmed) return;
     app.job.running = true;
     app.job.done = false;
+    app.job.cancel = false;
     app.job.progress = 0.0f;
     app.jobConsumed = false;
     app.jobTarget = Target::Shred;
@@ -333,6 +348,7 @@ void StartChange(AppState& app) {
     if (JobBusy(app)) return;
     app.job.running = true;
     app.job.done = false;
+    app.job.cancel = false;
     app.job.progress = 0.0f;
     app.jobConsumed = false;
     app.jobTarget = Target::Change;
@@ -346,7 +362,7 @@ void StartChange(AppState& app) {
         if (oldSecret.empty()) throw std::runtime_error("Enter the current password or key file.");
         const int op = app.manageMode;
         std::vector<uint8_t> newSecret;
-        if (op != 2) {  // removing a key needs no new one
+        if (op == 0 || op == 1) {  // removing a key, or making a recovery key, needs no new secret by hand
             if (app.chgNewUseKey) {
                 newSecret = ReadSecretFrom(true, "", app.chgNewKey);
                 if (newSecret.empty()) throw std::runtime_error("The new key file is empty.");
@@ -357,10 +373,20 @@ void StartChange(AppState& app) {
                 newSecret = ReadSecretFrom(false, app.chgNew1, "");
             }
         }
-        app.worker = std::thread([&app, oldSecret, newSecret, p, op]() mutable {
+        std::string recKeyPath;
+        if (op == 3) {
+            std::string dir = pathutil::CleanPath(app.recDir);
+            if (dir.empty()) throw std::runtime_error("Choose the folder to save the recovery key in, such as a USB drive.");
+            std::error_code dec;
+            if (!std::filesystem::is_directory(pathutil::ToPath(dir), dec))
+                throw std::runtime_error("That folder does not exist.");
+            recKeyPath = (pathutil::ToPath(dir) / (pathutil::ToPath(p).filename().string() + ".recovery.key")).string();
+        }
+        app.worker = std::thread([&app, oldSecret, newSecret, p, op, recKeyPath]() mutable {
             vault::OpResult r = op == 0 ? vault::ChangeSecret(oldSecret, newSecret, pathutil::ToPath(p))
                               : op == 1 ? vault::AddKeySlot(oldSecret, newSecret, pathutil::ToPath(p))
-                                        : vault::RemoveKeySlot(oldSecret, pathutil::ToPath(p));
+                              : op == 2 ? vault::RemoveKeySlot(oldSecret, pathutil::ToPath(p))
+                                        : generator::CreateRecoveryKey(oldSecret, pathutil::ToPath(p), pathutil::ToPath(recKeyPath));
             vault::SecureZero(oldSecret.data(), oldSecret.size());
             vault::SecureZero(newSecret.data(), newSecret.size());
             app.job.SetResult(r.ok, r.message);
@@ -374,6 +400,7 @@ void StartVerify(AppState& app) {
     if (JobBusy(app)) return;
     app.job.running = true;
     app.job.done = false;
+    app.job.cancel = false;
     app.job.progress = 0.0f;
     app.jobConsumed = false;
     app.jobTarget = Target::Verify;
@@ -407,7 +434,8 @@ void PollJob(AppState& app) {
             case Target::Shred:  label = "Shred"; break;
             case Target::Verify: label = "Verify"; break;
             case Target::Change:
-                label = app.manageMode == 1 ? "Add key" : app.manageMode == 2 ? "Remove key" : "Change password";
+                label = app.manageMode == 1 ? "Add key" : app.manageMode == 2 ? "Remove key"
+                      : app.manageMode == 3 ? "Recovery key" : "Change password";
                 break;
         }
         // The result of a text operation is the text itself (decrypted plaintext, or the encrypted
@@ -663,6 +691,7 @@ void SetOperationPath(AppState& app, const std::string& p, launchargs::Action ac
     const bool isFolderArchive = pathutil::EndsWith(p, "_folder.enc");
 
     std::snprintf(app.path, sizeof(app.path), "%s", p.c_str());
+    app.batchPaths.clear();
     app.activeTab = 0;
     switch (action) {
         case launchargs::Action::Encrypt:
@@ -687,16 +716,48 @@ std::wstring AsciiToWide(const char* s) {
     return w;
 }
 
-void HandleDrop(AppState& app, const std::string& dropped, int count) {
+void HandleDrop(AppState& app, const std::vector<std::string>& droppedAll) {
+    if (droppedAll.empty()) return;
     std::error_code ec;
-    const std::string p = pathutil::CleanPath(dropped);
+    const int count = (int)droppedAll.size();
+    const std::string p = pathutil::CleanPath(droppedAll[0]);
     const bool isDir = std::filesystem::is_directory(pathutil::ToPath(p), ec);
     const bool isEnc = pathutil::EndsWith(p, ".enc");
     const std::string extra = count > 1 ? " (only the first of " + std::to_string(count) + " items was used)" : "";
 
-    if (app.activeTab == 0) {
+    if (app.activeTab == 0 && count > 1) {
+        // Several items: if they are all plain files, take them all as a batch. Folders go one at a time.
+        std::vector<std::string> files;
+        bool allEnc = true, allPlain = true;
+        for (const std::string& d : droppedAll) {
+            std::string c = pathutil::CleanPath(d);
+            std::error_code e2;
+            if (std::filesystem::is_directory(pathutil::ToPath(c), e2)) { files.clear(); break; }
+            files.push_back(c);
+            if (pathutil::EndsWith(c, ".enc")) allPlain = false; else allEnc = false;
+        }
+        if (files.size() == droppedAll.size() && (allEnc || allPlain)) {
+            app.batchPaths = files;
+            app.mode = Mode::File;
+            app.encryptDirection = allPlain;
+            app.path[0] = '\0';
+            app.activeTab = 0;
+            AddLog(app, "Dropped " + std::to_string(files.size()) + " files to " +
+                            (allPlain ? "encrypt." : "decrypt."), true);
+        } else {
+            SetOperationPath(app, p, launchargs::Action::Open);
+            app.batchPaths.clear();
+            AddLog(app, "Dropped: " + p + " (several items were dropped, but a batch needs files that are "
+                        "all plain or all .enc, with no folders. Only the first item was used.)", true);
+        }
+    } else if (app.activeTab == 0) {
+        app.batchPaths.clear();
         SetOperationPath(app, p, launchargs::Action::Open);
         AddLog(app, "Dropped: " + p + extra, true);
+    } else if (app.activeTab == 4) {
+        if (isDir) { AddLog(app, "Drop an encrypted file on the Manage tab, not a folder.", false); return; }
+        std::snprintf(app.chgFile, sizeof(app.chgFile), "%s", p.c_str());
+        AddLog(app, "Dropped for Manage: " + p + extra, true);
     } else if (app.activeTab == 2) {
         if (isDir) { AddLog(app, "Drop a file on the Tools tab, not a folder.", false); return; }
         char* target = isEnc ? app.inspectPath : app.hashPath;
@@ -709,9 +770,10 @@ void HandleDrop(AppState& app, const std::string& dropped, int count) {
 AppState* g_dropTarget = nullptr;
 
 void DropCallback(GLFWwindow*, int count, const char** paths) {
-    if (g_dropTarget && count > 0 && paths && paths[0]) {
-        g_dropTarget->pendingDrop = paths[0];  // GLFW delivers UTF-8
-        g_dropTarget->pendingDropCount = count;
+    if (g_dropTarget && count > 0 && paths) {
+        g_dropTarget->pendingDrops.clear();
+        for (int i = 0; i < count; i++)
+            if (paths[i]) g_dropTarget->pendingDrops.push_back(paths[i]);  // GLFW delivers UTF-8
     }
 }
 
@@ -810,9 +872,9 @@ int main(int argc, char** argv) {
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
 
-        if (!app.pendingDrop.empty()) {
-            HandleDrop(app, app.pendingDrop, app.pendingDropCount);
-            app.pendingDrop.clear();
+        if (!app.pendingDrops.empty()) {
+            HandleDrop(app, app.pendingDrops);
+            app.pendingDrops.clear();
             app.lastActivity = glfwGetTime();  // a drop counts as activity for auto-lock
         }
 
@@ -933,7 +995,8 @@ int main(int argc, char** argv) {
                 ImGui::PopID();
             }
 
-            float rightEdge = vp->WorkSize.x - 400;
+            const bool showCancel = JobBusy(app) && app.jobTarget != Target::Change;
+            float rightEdge = vp->WorkSize.x - (showCancel ? 500.0f : 400.0f);
             ImGui::SameLine(rightEdge);
             {
                 int mins = kAutoLockMinutes[app.autoLockIdx];
@@ -953,6 +1016,13 @@ int main(int argc, char** argv) {
             ImGui::PushStyleColor(ImGuiCol_Text, busy ? theme::kGold : theme::kGreen);
             ImGui::Text(busy ? "RUNNING" : "READY");
             ImGui::PopStyleColor();
+            if (showCancel) {
+                ImGui::SameLine();
+                const bool cancelling = app.job.cancel.load();
+                ImGui::BeginDisabled(cancelling);
+                if (ImGui::SmallButton(cancelling ? "CANCELLING..." : "CANCEL")) app.job.cancel = true;
+                ImGui::EndDisabled();
+            }
         }
         ImGui::Spacing();
         ImGui::Separator();
@@ -1009,7 +1079,18 @@ int main(int argc, char** argv) {
                     // Encrypting a folder picks a folder; everything else picks a file
                     // (decrypting a folder starts from its .enc file).
                     bool pickFolder = app.mode == Mode::Folder && app.encryptDirection;
-                    PathRow(app, "##path", app.path, sizeof(app.path), !pickFolder, pickFolder);
+                    if (app.mode == Mode::File && app.batchPaths.size() > 1) {
+                        ImGui::Text("%d files selected", (int)app.batchPaths.size());
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("CLEAR")) app.batchPaths.clear();
+                        ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
+                        for (size_t i = 0; i < app.batchPaths.size() && i < 4; i++)
+                            ImGui::TextUnformatted(pathutil::ToPath(app.batchPaths[i]).filename().string().c_str());
+                        if (app.batchPaths.size() > 4) ImGui::Text("...and %d more", (int)app.batchPaths.size() - 4);
+                        ImGui::PopStyleColor();
+                    } else {
+                        PathRow(app, "##path", app.path, sizeof(app.path), !pickFolder, pickFolder);
+                    }
                 }
 
                 ImGui::Spacing();
@@ -1053,7 +1134,7 @@ int main(int argc, char** argv) {
                     ImGui::TextWrapped("After encrypting, the original %s will be permanently destroyed. "
                                        "Make sure you will remember the password or still have the key file: "
                                        "without it the data cannot be recovered.",
-                                       app.mode == Mode::Folder ? "folder and everything in it" : "file");
+                                       app.mode == Mode::Folder ? "folder and everything in it" : (app.batchPaths.size() > 1 ? "files" : "file"));
                     ImGui::Spacing();
                     if (ImGui::Button("ENCRYPT AND DESTROY", ImVec2(200, 32))) {
                         ImGui::CloseCurrentPopup();
@@ -1340,17 +1421,20 @@ int main(int argc, char** argv) {
             // ---------------- MANAGE: change password, right-click menu ----------------
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float leftW = (avail.x - gap) * 0.62f;
-            static const char* kManageTitle[] = {"CHANGE PASSWORD", "ADD ANOTHER KEY", "REMOVE A KEY"};
+            static const char* kManageTitle[] = {"CHANGE PASSWORD", "ADD ANOTHER KEY", "REMOVE A KEY", "MAKE A RECOVERY KEY"};
             const int op = app.manageMode;
             if (BeginCard("changecard", ImVec2(leftW, avail.y), kManageTitle[op])) {
-                PillButton("CHANGE", op == 0, ImVec2(90, 26));
+                PillButton("CHANGE", op == 0, ImVec2(80, 26));
                 if (ImGui::IsItemClicked()) { app.manageMode = 0; app.manageStatus.clear(); }
                 ImGui::SameLine();
-                PillButton("ADD A KEY", op == 1, ImVec2(100, 26));
+                PillButton("ADD A KEY", op == 1, ImVec2(90, 26));
                 if (ImGui::IsItemClicked()) { app.manageMode = 1; app.manageStatus.clear(); }
                 ImGui::SameLine();
-                PillButton("REMOVE A KEY", op == 2, ImVec2(120, 26));
+                PillButton("REMOVE A KEY", op == 2, ImVec2(110, 26));
                 if (ImGui::IsItemClicked()) { app.manageMode = 2; app.manageStatus.clear(); }
+                ImGui::SameLine();
+                PillButton("RECOVERY KEY", op == 3, ImVec2(110, 26));
+                if (ImGui::IsItemClicked()) { app.manageMode = 3; app.manageStatus.clear(); }
                 ImGui::Spacing();
 
                 ImGui::TextColored(theme::kTextDim, "Encrypted file");
@@ -1358,7 +1442,7 @@ int main(int argc, char** argv) {
 
                 ImGui::Spacing();
                 ImGui::TextColored(theme::kTextDim, op == 2 ? "Password or key file of the key to remove"
-                                                            : op == 1 ? "A password or key file that already opens it"
+                                                            : op >= 1 ? "A password or key file that already opens it"
                                                                       : "Current password or key file");
                 ImGui::Checkbox("Use key file##chgold", &app.chgOldUseKey);
                 if (app.chgOldUseKey) {
@@ -1369,7 +1453,12 @@ int main(int argc, char** argv) {
                                              ImGuiInputTextFlags_Password);
                 }
 
-                if (op != 2) {
+                if (op == 3) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(theme::kTextDim, "Save the recovery key in this folder (a USB drive is ideal)");
+                    PathRow(app, "##recdir", app.recDir, sizeof(app.recDir), false, true);
+                }
+                if (op == 0 || op == 1) {
                     ImGui::Spacing();
                     ImGui::TextColored(theme::kTextDim, op == 1 ? "The extra password or key file" : "New password or key file");
                     ImGui::Checkbox("Use key file##chgnew", &app.chgNewUseKey);
@@ -1389,7 +1478,7 @@ int main(int argc, char** argv) {
                 ImGui::Spacing();
                 const bool busy = JobBusy(app);
                 ImGui::BeginDisabled(busy);
-                static const char* kManageButton[] = {"CHANGE PASSWORD", "ADD KEY", "REMOVE KEY"};
+                static const char* kManageButton[] = {"CHANGE PASSWORD", "ADD KEY", "REMOVE KEY", "MAKE RECOVERY KEY"};
                 if (ImGui::Button(busy ? "WORKING..." : kManageButton[op], ImVec2(220, 36))) StartChange(app);
                 ImGui::EndDisabled();
                 if (!app.manageStatus.empty())
@@ -1401,12 +1490,16 @@ int main(int argc, char** argv) {
                               "second person their own password, or to keep a key file as a spare."
                   : op == 2 ? "Removes the key you enter above. The last remaining key cannot be removed, and "
                               "the other keys keep working."
+                  : op == 3 ? "Makes a new random key file and adds it as one more way to open this file, so a "
+                              "forgotten password is not the end. Anyone who has the key file can open the file, so "
+                              "keep it somewhere safe and separate from the encrypted file."
                             : "Only the file's header is rewritten, so this is instant for any file size and the "
                               "encrypted data is never touched. It works on files made with version 2.0 or newer; "
                               "older files must be decrypted and encrypted again first. Use the Generate tab for a "
                               "strong new password.");
                 if (op != 0)
                     ImGui::TextColored(theme::kTextDim, "Only files made with version 2.0 or newer have key slots.");
+                if (op == 3) ImGui::TextColored(theme::kTextDim, "Uses one of the file's 4 key slots.");
             }
             EndCard();
 

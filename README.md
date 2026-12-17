@@ -14,6 +14,9 @@ An open-source desktop app for encrypting text, files, and folders, with secure 
 - **Change a password instantly**: each file has its own random key, locked by your password. Changing the password rewrites only a 370-byte header, so it takes no time even for a huge file
 - **Password or key file**: unlock with a passphrase, or use any file as the key
 - **Several keys per file**: add up to four passwords or key files to one file (a spare key file, or a second person's own password), and remove any of them again. Any one opens the file
+- **Recovery key**: one click makes a random key file and adds it as another way to open a file, so a forgotten password is not the end. Keep it on a USB drive, away from the file
+- **Several files at once**: drop or pick many files and encrypt or decrypt them in one go, each with its own result. Existing outputs are never overwritten
+- **Cancel**: stop any long job from the top bar. Half-written output is removed. (Once "delete the original" has started destroying the original, it can no longer be stopped, because the new file is already checked)
 - **Password strength meter**: a quick estimate while you type a password to encrypt with. It is advice only and never blocks you
 - **Encrypt, then delete the original** (optional): the new file is re-read and checked first, and the original is destroyed only if the check passes
 - **Update notice** (optional): the app can tell you when a newer release exists. It never downloads or installs anything. See "Update check" below
@@ -79,6 +82,7 @@ securevault-cli decrypt  report.pdf.enc
 securevault-cli encrypt  photos --keyfile my.key     # a folder, with a key file
 securevault-cli verify   report.pdf.enc
 securevault-cli passwd   report.pdf.enc              # change the password or key file (asks for the old and new)
+securevault-cli recoverykey report.pdf.enc usb/report.key   # make a recovery key file and add it
 securevault-cli addkey   report.pdf.enc              # let a second password or key file open it (up to 4)
 securevault-cli rmkey    report.pdf.enc              # remove the key you enter (never the last one)
 securevault-cli encrypt  report.pdf --shred-original # check the new file, then destroy the original (asks you to type YES)
@@ -145,7 +149,7 @@ src/
   wordlist.hpp              the 2048-word passphrase list
   cli.cpp                   the securevault-cli command line tool
   settings.hpp, version.hpp remembered preferences and the version number
-tests/                      crypto, file format, feature, and damaged-file tests, plus a command line script
+tests/                      crypto, file format, feature, attack and damaged-file tests, a command line script, and tests/fuzz (fuzz harnesses and seed files)
 THREAT_MODEL.md             what it protects against, and the file format
 third_party/imgui/          Dear ImGui
 third_party/argon2/         Argon2 reference implementation

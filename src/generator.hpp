@@ -4,6 +4,8 @@
 #pragma once
 
 #include <filesystem>
+#include <vector>
+#include "vault.hpp"
 #include <string>
 
 namespace generator {
@@ -40,5 +42,12 @@ unsigned RandomBelow(unsigned n);
 // Writes `bytes` random bytes to `path` (an existing file is replaced).
 // Returns false and fills `error` on failure.
 bool WriteKeyFile(const std::filesystem::path& path, size_t bytes, std::string& error);
+
+// Makes a new random key file at key_path and adds it as one more way to open `encrypted_file`
+// (which needs one of its current secrets), so a lost password can be recovered. Refuses to
+// replace an existing file. If adding the key fails, the new key file is removed again.
+vault::OpResult CreateRecoveryKey(const std::vector<uint8_t>& existing_secret,
+                                  const std::filesystem::path& encrypted_file,
+                                  const std::filesystem::path& key_path);
 
 }  // namespace generator

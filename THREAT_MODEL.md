@@ -66,6 +66,21 @@ This document says what that protects against and what it doesn't.
   there is a moment in which someone who can already write inside that same
   folder could swap something in. Folders that other people can write to are
   not a safe place to work.
+- **Recovery keys.** A recovery key file is a full key: anyone who has it and a
+  copy of the encrypted file can open that file. It uses one of the four key
+  slots. It is never written over an existing file, and if adding it fails the
+  new key file is deleted again. Store it away from the file it unlocks.
+- **Cancel and batches.** Cancelling stops between chunks and removes the
+  half-written output. A batch handles each file on its own: it never replaces
+  an existing output, skips links and folders, and one failure does not stop the
+  rest. With "delete the original" on, only files that were encrypted and
+  checked lose their original. Shredding, once started, is not cancelled midway,
+  because a half-overwritten original is neither usable nor gone.
+- **Fuzzing.** The file reader, folder-archive reader, encrypted-text reader, and
+  the settings, version and base64 parsers are fuzzed (tests/fuzz). A short
+  sanitized run happens on every build, and a coverage-guided libFuzzer run
+  happens in CI. That finds crashes and broken promises (such as writing outside
+  the destination) but cannot prove their absence.
 - **Hostile archives.** A folder archive is only trusted after it decrypts
   correctly, but whoever knows the password could still craft a bad one. Every
   length is checked against the real size of the archive, names that escape the
