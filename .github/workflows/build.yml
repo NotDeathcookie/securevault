@@ -143,13 +143,22 @@ jobs:
           cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DSECUREVAULT_BUILD_TESTS=ON \
             -DCMAKE_C_FLAGS="$SAN" -DCMAKE_CXX_FLAGS="$SAN" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
       - name: Build
-        run: cmake --build build-asan --target vault_tests feature_tests mangle_tests security_tests securevault-cli -j
+        run: cmake --build build-asan --target vault_tests feature_tests mangle_tests security_tests fuzz_fileformat_smoke fuzz_archive_smoke fuzz_text_smoke fuzz_misc_smoke securevault-cli -j
       - name: Run tests
         run: |
           ./build-asan/vault_tests
           ./build-asan/feature_tests
           ./build-asan/mangle_tests
           ./build-asan/security_tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      - name: Fuzz smoke runs (sanitized)
+        run: |
+          ./build-asan/fuzz_archive_smoke 20000 1 tests/fuzz/corpus/archive
+          ./build-asan/fuzz_misc_smoke 50000 1 tests/fuzz/corpus/misc
+          ./build-asan/fuzz_fileformat_smoke 2000 1 tests/fuzz/corpus/fileformat
+          ./build-asan/fuzz_text_smoke 1000 1 tests/fuzz/corpus/text
         env:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -170,6 +179,53 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+  # Coverage-guided fuzzing (libFuzzer, Clang). Each harness feeds mutated bytes to a parser that reads
+  # untrusted input: encrypted files, folder archives, encrypted text, settings and update replies.
+  # A short run on every push; a crash is saved as a downloadable artifact. It does not block releases
+  # (it is not listed under "needs" of the release job), but a red result should be looked at.
+  fuzz:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libglfw3-dev libssl-dev libgl1-mesa-dev
+      - name: Work around ASan and address randomization on the runner
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+      - name: Build the fuzzers
+        run: |
+          FLAGS="-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -g -O1"
+          CC=clang CXX=clang++ cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=Debug \
+            -DSECUREVAULT_BUILD_TESTS=ON -DSECUREVAULT_BUILD_FUZZ=ON \
+            -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS"
+          cmake --build build-fuzz --target fuzz_fileformat fuzz_archive fuzz_text fuzz_misc -j
+      - name: Fuzz
+        run: |
+          set -e
+          mkdir -p fuzz-work
+          cd fuzz-work
+          run() { # name seconds extra-args
+            n=$1; secs=$2; shift 2
+            mkdir -p corpus-$n
+            ../build-fuzz/fuzz_$n corpus-$n ../tests/fuzz/corpus/$n -max_total_time=$secs -timeout=30 \
+              -rss_limit_mb=3000 -print_final_stats=1 "$@"
+          }
+          run archive 60 -max_len=65536
+          run misc 45 -max_len=4096 -dict=../tests/fuzz/misc.dict
+          run fileformat 90 -max_len=4096 -dict=../tests/fuzz/fileformat.dict
+          run text 60 -max_len=2048 -dict=../tests/fuzz/fileformat.dict
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      - name: Keep any crash for inspection
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: |
+            fuzz-work/crash-*
+            fuzz-work/timeout-*
+            fuzz-work/oom-*
 
   # Tags only: refuse to release if the tag and the version in the code disagree.
   version-check:
